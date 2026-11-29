@@ -161,6 +161,72 @@ class MoneySoundboxService : NotificationListenerService() {
             "com.airpay.vn" to "ShopeePay"
         )
 
+        private val IGNORED_NON_BANK_PACKAGE_PREFIXES: List<String> = listOf(
+            "org.telegram",
+            "org.thunderdog.challegram",
+            "com.zing.zalo",
+            "com.facebook.",
+            "com.whatsapp",
+            "com.discord",
+            "com.viber",
+            "com.tencent.mm",
+            "com.instagram.",
+            "com.ss.android.ugc",
+            "com.zhiliaoapp",
+            "com.google.android.gm",
+            "com.microsoft.office.outlook",
+            "com.yahoo.mobile.client.android.mail",
+            "com.android.email",
+            "com.android.chrome",
+            "com.google.android.googlequicksearchbox",
+            "com.google.android.youtube",
+            "com.bitget",
+            "com.binance",
+            "com.okinc",
+            "com.bybit",
+            "com.coinbase",
+            "com.shopee",
+            "com.lazada",
+            "com.grabtaxi",
+            "com.android.deskclock",
+            "com.vivo.alarmclock",
+            "com.vivo.weather"
+        )
+
+        fun isIgnoredNonBankPackage(pkg: String): Boolean {
+            val lower = pkg.lowercase(Locale.ROOT)
+            if (lower == "android" || lower == "com.android.systemui") return true
+            return IGNORED_NON_BANK_PACKAGE_PREFIXES.any { lower.startsWith(it) }
+        }
+
+        fun isFailedOrNonTransaction(rawCombined: String): Boolean {
+            return rawCombined.contains(
+                Regex(
+                    """(?:không thành công|khong thanh cong|chưa thanh toán|chua thanh toan|chưa thành công|chua thanh cong|bị từ chối|bi tu choi|từ chối|tu choi|thất bại|that bai|không đủ số dư|khong du so du|số dư không đủ|so du khong du|số dư thẻ không đủ|so du the khong du|không thể thực hiện|khong the thuc hien|không hợp lệ|khong hop le|bị hủy|bi huy|đã hủy|da huy|hủy giao dịch|huy giao dich|\bdeclined\b|\bfailed\b|\bunsuccessful\b|\binsufficient\b|\brejected\b|\bcancelled\b|\bcanceled\b|quá hạn|qua han|nhắc thanh toán|nhac thanh toan|sắp đến hạn|sap den han|vui lòng thanh toán|vui long thanh toan|\bmã otp\b|\bma otp\b|\botp\b|mã xác thực|ma xac thuc|bản tin|ban tin|giá xăng|gia xang|giá vàng|gia vang|tỷ giá|ty gia|dự báo thời tiết)""",
+                    RegexOption.IGNORE_CASE
+                )
+            )
+        }
+
+        fun shouldProcessNotification(
+            pkg: String,
+            title: String,
+            body: String,
+            allowAllApps: Boolean,
+            selfPackageName: String = ""
+        ): Boolean {
+            if (pkg.isBlank() || isIgnoredNonBankPackage(pkg)) return false
+            val isSimulatedSelf = selfPackageName.isNotBlank() &&
+                pkg == selfPackageName &&
+                title.contains("Biến động số dư", ignoreCase = true)
+            if (selfPackageName.isNotBlank() && pkg == selfPackageName) {
+                return isSimulatedSelf
+            }
+            if (KNOWN_BANK_PACKAGES.containsKey(pkg)) return true
+            if (!allowAllApps) return false
+            return isBankRelatedNotification(pkg, title, body)
+        }
+
         fun isNotificationListenerGranted(context: Context): Boolean {
             val flat = Settings.Secure.getString(
                 context.contentResolver,
@@ -558,6 +624,9 @@ class MoneySoundboxService : NotificationListenerService() {
             val rawCombined = "$title $body".replace('\n', ' ').trim()
             if (rawCombined.isBlank()) return null
 
+            // Chặn tuyệt đối giao dịch thất bại / bị từ chối / không đủ số dư / OTP / bản tin giá cả
+            if (isFailedOrNonTransaction(rawCombined)) return null
+
             val isCardNotification = rawCombined.contains(
                 Regex(
                     """(?:\bthẻ\b|\bcard\b|visa|mastercard|jcb|amex|sử dụng tại|su dung tai|sử dụng thẻ|su dung the|giao dịch thẻ|giao dich the|thanh toán thẻ|thanh toan the)""",
@@ -757,15 +826,17 @@ class MoneySoundboxService : NotificationListenerService() {
         }
 
         private fun isBankRelatedNotification(pkg: String, title: String, body: String): Boolean {
+            if (isIgnoredNonBankPackage(pkg)) return false
             if (KNOWN_BANK_PACKAGES.containsKey(pkg)) return true
             val combined = "$title $body"
+            if (isFailedOrNonTransaction(combined)) return false
             if (detectBankNameFromContent(combined, "").isNotBlank()) return true
             val lowerPkg = pkg.lowercase(Locale.ROOT)
-            if (lowerPkg.contains("bank") || lowerPkg.contains("pay") || lowerPkg.contains("wallet") || lowerPkg.contains("momo")) {
+            if (lowerPkg.contains("bank") || lowerPkg.contains("vnpay") || lowerPkg.contains("momo") || lowerPkg.contains("zalopay")) {
                 return true
             }
             return combined.contains(
-                Regex("""(?:biến động số dư|bien dong so du|số dư|so du|\bTK\b|tài khoản|tai khoan|chuyển khoản|chuyen khoan|VND|VNĐ)""", RegexOption.IGNORE_CASE)
+                Regex("""(?:biến động số dư|bien dong so du|số dư khả dụng|so du kha dung|số dư cuối|so du cuoi|\bSD\s*[:=]|\bSTK\b|\bTK\s+[0-9xX*]{4,}|tài khoản\s*[:#]?\s*[0-9xX*]{4,}|chuyển khoản|chuyen khoan)""", RegexOption.IGNORE_CASE)
             )
         }
 
@@ -784,7 +855,7 @@ class MoneySoundboxService : NotificationListenerService() {
             val items = mutableListOf<ScannedNotificationItem>()
             for (sbn in rawNotifications) {
                 val pkg = sbn.packageName.orEmpty()
-                if (pkg == "android" || pkg == "com.android.systemui") continue
+                if (isIgnoredNonBankPackage(pkg)) continue
 
                 val (title, body) = extractNotificationTitleAndBody(sbn.notification)
                 if (title.isBlank() && body.isBlank()) continue
@@ -794,8 +865,8 @@ class MoneySoundboxService : NotificationListenerService() {
                     continue
                 }
 
-                val bankTx = parseBankTransaction(title, body)
                 val isBank = isBankRelatedNotification(pkg, title, body)
+                val bankTx = if (isBank) parseBankTransaction(title, body) else null
                 val appName = resolveAppDisplayName(appCtx, pkg, title, body)
 
                 items.add(
@@ -1226,15 +1297,12 @@ class MoneySoundboxService : NotificationListenerService() {
         val isSimulatedSelfBankNotif = pkg == applicationContext.packageName &&
             title.contains("Biến động số dư", ignoreCase = true)
 
-        // Chặn đọc lặp thông báo của chính dịch vụ hẹn giờ / tải video
-        if (pkg == applicationContext.packageName && !isSimulatedSelfBankNotif) {
+        val allowAllApps = isAllAppsMode(applicationContext)
+        if (!shouldProcessNotification(pkg, title, body, allowAllApps, applicationContext.packageName)) {
             return
         }
 
         val knownBankName = KNOWN_BANK_PACKAGES[pkg]
-        val allowAllApps = isAllAppsMode(applicationContext)
-        if (!isSimulatedSelfBankNotif && knownBankName == null && !allowAllApps) return
-
         val bankTx = parseBankTransaction(title, body) ?: return
         val bankLabel = knownBankName ?: detectBankNameFromContent("$title $body")
 

@@ -435,9 +435,15 @@ object DirectVideoExtractor {
 
                         val imagesArr = data.optJSONArray("images")
                         if (imagesArr != null && imagesArr.length() > 0) {
+                            val imageHeaders = mapOf("User-Agent" to DESKTOP_UA)
                             val photoItems = mutableListOf<ExtractedMediaItem>()
                             for (i in 0 until imagesArr.length()) {
-                                val imgUrl = imagesArr.optString(i)
+                                val rawElem = imagesArr.opt(i)
+                                val imgUrl = when (rawElem) {
+                                    is String -> rawElem
+                                    is JSONObject -> rawElem.optString("url").ifBlank { rawElem.optString("src") }
+                                    else -> ""
+                                }
                                 if (imgUrl.startsWith("http")) {
                                     photoItems.add(
                                         ExtractedMediaItem(
@@ -445,7 +451,7 @@ object DirectVideoExtractor {
                                             mediaType = MediaType.IMAGE,
                                             ext = "jpg",
                                             titleSuffix = "Anh_${i + 1}",
-                                            headers = headers
+                                            headers = imageHeaders
                                         )
                                     )
                                 }
@@ -474,7 +480,7 @@ object DirectVideoExtractor {
                                     author = authorName,
                                     durationSec = data.optLong("duration", 0L),
                                     thumbnailUrl = data.optString("cover").ifBlank { photoItems.first().url },
-                                    headers = headers,
+                                    headers = imageHeaders,
                                     platform = VideoPlatform.TIKTOK,
                                     engineUsed = "TikTok Photo Slideshow (${photoItems.size} ảnh)",
                                     mediaType = MediaType.IMAGE,
@@ -610,24 +616,30 @@ object DirectVideoExtractor {
                     ?.optString(0)
                     ?.takeIf { it.startsWith("http") }
 
-                // Photo Story (image_post_info)
+                // Photo Post / Photo Story (image_post_info) — ưu tiên định dạng JPEG/JPG thay vì HEIC
                 val imgPostArr = targetAweme.optJSONObject("image_post_info")?.optJSONArray("images")
                 if (imgPostArr != null && imgPostArr.length() > 0) {
                     val photoItems = mutableListOf<ExtractedMediaItem>()
+                    val imageHeaders = mapOf("User-Agent" to DESKTOP_UA)
                     for (i in 0 until imgPostArr.length()) {
                         val imgObj = imgPostArr.optJSONObject(i) ?: continue
-                        val imgUrl = imgObj.optJSONObject("display_image")
-                            ?.optJSONArray("url_list")
-                            ?.optString(0)
-                            .orEmpty()
+                        val urlList = imgObj.optJSONObject("display_image")?.optJSONArray("url_list")
+                            ?: imgObj.optJSONObject("owner_watermark_image")?.optJSONArray("url_list")
+                        val candidatesList = (0 until (urlList?.length() ?: 0))
+                            .mapNotNull { urlList?.optString(it) }
+                            .filter { it.startsWith("http") }
+                        val imgUrl = candidatesList.firstOrNull {
+                            val lower = it.lowercase()
+                            lower.contains(".jpeg") || lower.contains(".jpg") || lower.contains(".png") || lower.contains(".webp")
+                        } ?: candidatesList.firstOrNull().orEmpty()
                         if (imgUrl.startsWith("http")) {
                             photoItems.add(
                                 ExtractedMediaItem(
                                     url = imgUrl,
                                     mediaType = MediaType.IMAGE,
-                                    ext = "jpg",
-                                    titleSuffix = "Story_${i + 1}",
-                                    headers = headers
+                                    ext = if (imgUrl.lowercase().contains(".webp")) "webp" else "jpg",
+                                    titleSuffix = "Anh_${i + 1}",
+                                    headers = imageHeaders
                                 )
                             )
                         }
@@ -637,7 +649,7 @@ object DirectVideoExtractor {
                             listOf(
                                 VideoFormatOption(
                                     id = "audio_mp3",
-                                    label = "🎵 Nhạc nền Story (MP3)",
+                                    label = "🎵 Nhạc nền bài ảnh (MP3)",
                                     qualityBadge = "MP3",
                                     downloadUrl = musicUrl,
                                     mediaType = MediaType.AUDIO,
@@ -652,9 +664,9 @@ object DirectVideoExtractor {
                             title = sanitizeTitle(desc),
                             author = author,
                             thumbnailUrl = photoItems.first().url,
-                            headers = headers,
+                            headers = imageHeaders,
                             platform = VideoPlatform.TIKTOK,
-                            engineUsed = "On-Device TikTok Story Feed (${photoItems.size} ảnh)",
+                            engineUsed = "On-Device TikTok Photo Feed (${photoItems.size} ảnh)",
                             mediaType = MediaType.IMAGE,
                             formats = formats,
                             mediaItems = photoItems
@@ -711,56 +723,62 @@ object DirectVideoExtractor {
         val musicUrl = Regex(""""playUrl"\s*:\s*"(https?:[^"]+)"""").find(jsonText)
             ?.groupValues?.get(1)?.let { unescapeJsonString(it) }
 
-        // 1. Kiểm tra Video Story / Video thường (hỗ trợ cả string phẳng lẫn mảng UrlList/urlList)
-        val videoPatterns = listOf(
-            Regex(""""playAddr"\s*:\s*"(https?:[^"]+)""""),
-            Regex(""""downloadAddr"\s*:\s*"(https?:[^"]+)""""),
-            Regex(""""PlayAddr"\s*:\s*\{[^}]*?"UrlList"\s*:\s*\[\s*"(https?:[^"]+)""""),
-            Regex(""""playAddr"\s*:\s*\{[^}]*?"urlList"\s*:\s*\[\s*"(https?:[^"]+)"""")
-        )
-        for (pat in videoPatterns) {
-            val match = pat.find(jsonText)
-            if (match != null) {
-                val videoUrl = unescapeJsonString(match.groupValues[1])
-                if (videoUrl.startsWith("http")) {
-                    return ExtractedVideo(
-                        sourceUrl = sourceUrl,
-                        downloadUrl = videoUrl,
-                        title = sanitizeTitle(title),
-                        headers = dlHeaders,
-                        platform = VideoPlatform.TIKTOK,
-                        engineUsed = "On-Device TikTok Web",
-                        mediaType = MediaType.VIDEO,
-                        formats = buildDefaultFormats(videoUrl, videoUrl, null, dlHeaders, MediaType.VIDEO, musicUrl)
-                    )
-                }
-            }
-        }
-
-        // 2. Kiểm tra Photo Story / Slideshow (imagePost.images[].imageURL.urlList)
+        // 1. ƯU TIÊN kiểm tra bài đăng Ảnh / Slideshow (imagePost) TRƯỚC Video!
+        //    Vì bài đăng ảnh TikTok vẫn có trường "playAddr" chứa nhạc nền hoặc video gợi ý,
+        //    nếu kiểm tra video trước sẽ nhận nhầm thành video hỏng thay vì tải trọn bộ ảnh!
         val imagePostIdx = jsonText.indexOf("\"imagePost\"")
         if (imagePostIdx >= 0) {
-            val slice = jsonText.substring(imagePostIdx, (imagePostIdx + 30000).coerceAtMost(jsonText.length))
-            val imgMatches = Regex(""""urlList"\s*:\s*\[\s*"(https?:[^"]+)"""").findAll(slice)
-            val photoItems = imgMatches.mapNotNull { m ->
-                val u = unescapeJsonString(m.groupValues[1])
-                if (u.startsWith("http") && !u.endsWith(".mp3")) u else null
-            }.distinct().mapIndexed { idx, imgUrl ->
+            val braceStart = jsonText.indexOf('{', imagePostIdx)
+            val balanced = if (braceStart >= 0) extractBalancedJson(jsonText, braceStart, '{', '}') else null
+            val imageHeaders = mapOf("User-Agent" to DESKTOP_UA)
+            val photoUrls = mutableListOf<String>()
+
+            if (balanced != null) {
+                runCatching {
+                    val imgPostObj = JSONObject(balanced)
+                    val imgs = imgPostObj.optJSONArray("images")
+                    if (imgs != null) {
+                        for (i in 0 until imgs.length()) {
+                            val itemObj = imgs.optJSONObject(i) ?: continue
+                            val urlList = itemObj.optJSONObject("imageURL")?.optJSONArray("urlList")
+                                ?: itemObj.optJSONObject("displayImage")?.optJSONArray("urlList")
+                            val cands = (0 until (urlList?.length() ?: 0))
+                                .mapNotNull { urlList?.optString(it) }
+                                .filter { it.startsWith("http") && !it.endsWith(".mp3") }
+                            val chosen = cands.firstOrNull {
+                                val lower = it.lowercase()
+                                lower.contains(".jpeg") || lower.contains(".jpg") || lower.contains(".png") || lower.contains(".webp")
+                            } ?: cands.firstOrNull()
+                            if (!chosen.isNullOrBlank()) photoUrls.add(chosen)
+                        }
+                    }
+                }
+            }
+
+            if (photoUrls.isEmpty()) {
+                val slice = jsonText.substring(imagePostIdx, (imagePostIdx + 30000).coerceAtMost(jsonText.length))
+                Regex(""""urlList"\s*:\s*\[\s*"(https?:[^"]+)"""").findAll(slice).forEach { m ->
+                    val u = unescapeJsonString(m.groupValues[1])
+                    if (u.startsWith("http") && !u.endsWith(".mp3")) photoUrls.add(u)
+                }
+            }
+
+            val photoItems = photoUrls.distinct().mapIndexed { idx, imgUrl ->
                 ExtractedMediaItem(
                     url = imgUrl,
                     mediaType = MediaType.IMAGE,
-                    ext = "jpg",
-                    titleSuffix = "Story_${idx + 1}",
-                    headers = dlHeaders
+                    ext = if (imgUrl.lowercase().contains(".webp")) "webp" else "jpg",
+                    titleSuffix = "Anh_${idx + 1}",
+                    headers = imageHeaders
                 )
-            }.toList()
+            }
 
             if (photoItems.isNotEmpty()) {
                 val formats = if (musicUrl != null) {
                     listOf(
                         VideoFormatOption(
                             id = "audio_mp3",
-                            label = "🎵 Nhạc nền Story (MP3)",
+                            label = "🎵 Nhạc nền bài ảnh (MP3)",
                             qualityBadge = "MP3",
                             downloadUrl = musicUrl,
                             mediaType = MediaType.AUDIO,
@@ -774,13 +792,39 @@ object DirectVideoExtractor {
                     downloadUrl = photoItems.first().url,
                     title = sanitizeTitle(title),
                     thumbnailUrl = photoItems.first().url,
-                    headers = dlHeaders,
+                    headers = imageHeaders,
                     platform = VideoPlatform.TIKTOK,
-                    engineUsed = "On-Device TikTok Web Story (${photoItems.size} ảnh)",
+                    engineUsed = "On-Device TikTok Photo Slideshow (${photoItems.size} ảnh)",
                     mediaType = MediaType.IMAGE,
                     formats = formats,
                     mediaItems = photoItems
                 )
+            }
+        }
+
+        // 2. Kiểm tra Video Story / Video thường (hỗ trợ cả string phẳng lẫn mảng UrlList/urlList)
+        val videoPatterns = listOf(
+            Regex(""""playAddr"\s*:\s*"(https?:[^"]+)""""),
+            Regex(""""downloadAddr"\s*:\s*"(https?:[^"]+)""""),
+            Regex(""""PlayAddr"\s*:\s*\{[^}]*?"UrlList"\s*:\s*\[\s*"(https?:[^"]+)""""),
+            Regex(""""playAddr"\s*:\s*\{[^}]*?"urlList"\s*:\s*\[\s*"(https?:[^"]+)"""")
+        )
+        for (pat in videoPatterns) {
+            val match = pat.find(jsonText)
+            if (match != null) {
+                val videoUrl = unescapeJsonString(match.groupValues[1])
+                if (videoUrl.startsWith("http") && !videoUrl.endsWith(".mp3")) {
+                    return ExtractedVideo(
+                        sourceUrl = sourceUrl,
+                        downloadUrl = videoUrl,
+                        title = sanitizeTitle(title),
+                        headers = dlHeaders,
+                        platform = VideoPlatform.TIKTOK,
+                        engineUsed = "On-Device TikTok Web",
+                        mediaType = MediaType.VIDEO,
+                        formats = buildDefaultFormats(videoUrl, videoUrl, null, dlHeaders, MediaType.VIDEO, musicUrl)
+                    )
+                }
             }
         }
 
@@ -1934,6 +1978,7 @@ object DirectVideoExtractor {
                         val u = resUrl.orEmpty()
                         val isFbIgMp4 = u.contains(".mp4") && (u.contains("fbcdn.net") || u.contains("cdninstagram.com"))
                         val isTikTokVideo = platform == VideoPlatform.TIKTOK &&
+                            !storyUrl.contains("/photo/", ignoreCase = true) &&
                             (u.contains("tiktokcdn.com") || u.contains("tiktokv.com") || u.contains("byteoversea.com") || u.contains("ibytedtos.com") || u.contains("muscdn.com")) &&
                             (u.contains("/video/tos/") || u.contains("mime_type=video_mp4") || u.contains(".mp4"))
                         if (!completed && (isFbIgMp4 || isTikTokVideo)) {
@@ -1965,6 +2010,22 @@ object DirectVideoExtractor {
                             if (completed) return@postDelayed
                             val js = """
                                 (function() {
+                                    try {
+                                        var univ = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__');
+                                        if (univ && univ.textContent && univ.textContent.indexOf('"imagePost"') >= 0) {
+                                            var data = JSON.parse(univ.textContent);
+                                            var scope = data && data['__DEFAULT_SCOPE__'];
+                                            var detail = scope && (scope['webapp.video-detail'] || scope['webapp.photo-detail']);
+                                            var imgs = detail && detail.itemInfo && detail.itemInfo.itemStruct && detail.itemInfo.itemStruct.imagePost && detail.itemInfo.itemStruct.imagePost.images;
+                                            if (imgs && imgs.length > 0) {
+                                                var urls = imgs.map(function(x) {
+                                                    var list = x && x.imageURL && x.imageURL.urlList || [];
+                                                    return list.find(function(u){ return u.indexOf('.jpeg') >= 0 || u.indexOf('.jpg') >= 0; }) || list[0] || '';
+                                                }).filter(function(u){ return u.indexOf('http') === 0; });
+                                                if (urls.length > 0) return 'IMAGES:' + JSON.stringify(urls);
+                                            }
+                                        }
+                                    } catch (e) {}
                                     var v = document.querySelector('video');
                                     if (v && v.src && v.src.indexOf('http') === 0) return 'VIDEO:' + v.src;
                                     var srcEl = document.querySelector('video source');
@@ -1978,9 +2039,10 @@ object DirectVideoExtractor {
                                             html.match(/"PlayAddr"\s*:\s*\{[^}]*?"UrlList"\s*:\s*\[\s*"(https?:[^"]+)"/);
                                     if (m && m[1]) return 'VIDEO:' + m[1];
                                     var imgs = Array.from(document.querySelectorAll('img')).filter(function(i) {
-                                        return i.naturalWidth >= 400 && i.src && i.src.indexOf('http') === 0;
+                                        return i.naturalWidth >= 400 && i.src && i.src.indexOf('http') === 0 && i.src.indexOf('avt') < 0;
                                     });
-                                    if (imgs.length > 0) return 'IMAGE:' + imgs[0].src;
+                                    if (imgs.length > 1) return 'IMAGES:' + JSON.stringify(Array.from(new Set(imgs.map(function(i){ return i.src; }))));
+                                    if (imgs.length === 1) return 'IMAGE:' + imgs[0].src;
                                     return '';
                                 })();
                             """.trimIndent()
@@ -1992,6 +2054,43 @@ object DirectVideoExtractor {
                                     if (!wvCookie.isNullOrBlank()) mergedHeaders["Cookie"] = wvCookie
                                 }
                                 when {
+                                    unquoted.startsWith("IMAGES:") -> {
+                                        val arrStr = unquoted.removePrefix("IMAGES:")
+                                        val itemsList = runCatching {
+                                            val arr = JSONArray(arrStr)
+                                            buildList {
+                                                for (i in 0 until arr.length()) {
+                                                    val u = decodeHtmlEntities(arr.optString(i))
+                                                    if (u.startsWith("http")) {
+                                                        add(
+                                                            ExtractedMediaItem(
+                                                                url = u,
+                                                                mediaType = MediaType.IMAGE,
+                                                                ext = "jpg",
+                                                                titleSuffix = "Anh_${i + 1}",
+                                                                headers = mapOf("User-Agent" to DESKTOP_UA)
+                                                            )
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }.getOrDefault(emptyList())
+                                        if (itemsList.isNotEmpty()) {
+                                            finish(
+                                                ExtractedVideo(
+                                                    sourceUrl = storyUrl,
+                                                    downloadUrl = itemsList.first().url,
+                                                    title = "${platform.displayName}_Photos_${System.currentTimeMillis() / 1000}",
+                                                    thumbnailUrl = itemsList.first().url,
+                                                    headers = mapOf("User-Agent" to DESKTOP_UA),
+                                                    platform = platform,
+                                                    engineUsed = "WebView Photo Slideshow (${itemsList.size} ảnh)",
+                                                    mediaType = MediaType.IMAGE,
+                                                    mediaItems = itemsList
+                                                )
+                                            )
+                                        } else finish(null)
+                                    }
                                     unquoted.startsWith("VIDEO:") -> {
                                         val vUrl = decodeHtmlEntities(unquoted.removePrefix("VIDEO:"))
                                         if (vUrl.startsWith("http")) {

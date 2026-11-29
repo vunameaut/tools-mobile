@@ -3,10 +3,13 @@ package com.vunameaut.powertimer
 import com.vunameaut.powertimer.downloader.DirectVideoExtractor
 import com.vunameaut.powertimer.downloader.MediaType
 import com.vunameaut.powertimer.downloader.VideoPlatform
+import com.vunameaut.powertimer.service.BankTxDirection
+import com.vunameaut.powertimer.service.MoneySoundboxService
 import com.vunameaut.powertimer.service.VideoDownloadService
 import com.vunameaut.powertimer.ui.screens.CustomMemeSound
 import com.vunameaut.powertimer.ui.screens.MemeSoundboardStorage
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -138,6 +141,87 @@ class SoundboardAndShareTest {
         assertEquals(MediaType.IMAGE, extracted!!.mediaType)
         assertEquals(2, extracted.mediaItems.size)
         assertEquals("https://p16.tiktokcdn.com/img1.jpeg", extracted.mediaItems[0].url)
+    }
+
+    @Test
+    fun tiktokWebJsonParser_prioritizesImagePostOverDummyPlayAddrAndPrefersJpeg() {
+        val fakePhotoPostHtml = """
+            <html><script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">
+            {"desc":"Album anh da lat","video":{"playAddr":"https:\/\/v16.tiktokcdn.com\/dummy_audio.mp4"},"music":{"playUrl":"https:\/\/sf16.tiktokcdn.com\/bgm.mp3"},"imagePost":{"images":[{"imageURL":{"urlList":["https:\/\/p16.tiktokcdn.com\/slide1.heic","https:\/\/p16.tiktokcdn.com\/slide1.jpeg"]}},{"imageURL":{"urlList":["https:\/\/p16.tiktokcdn.com\/slide2.heic","https:\/\/p16.tiktokcdn.com\/slide2.jpeg"]}}],"cover":{"imageURL":{"urlList":["https:\/\/p16.tiktokcdn.com\/cover_dup.jpeg"]}}}}
+            </script></html>
+        """.trimIndent()
+
+        val extracted = DirectVideoExtractor.parseTikTokWebJson(
+            sourceUrl = "https://www.tiktok.com/@user/photo/7412345678901234569",
+            htmlOrJson = fakePhotoPostHtml,
+            dlHeaders = emptyMap()
+        )
+        assertNotNull(extracted)
+        assertEquals(MediaType.IMAGE, extracted!!.mediaType)
+        assertEquals(2, extracted.mediaItems.size)
+        assertEquals("https://p16.tiktokcdn.com/slide1.jpeg", extracted.mediaItems[0].url)
+        assertEquals("https://p16.tiktokcdn.com/slide2.jpeg", extracted.mediaItems[1].url)
+    }
+
+    @Test
+    fun soundboxFilters_rejectTelegramFailedAndDeclinedWhileKeepingRealBankTransactions() {
+        // 1. Telegram daily bulletin must be blocked by both package filter and content filter
+        assertFalse(
+            MoneySoundboxService.shouldProcessNotification(
+                pkg = "org.telegram.messenger",
+                title = "🤖Tra Cứu Hằng Ngày - PowerWatch",
+                body = "📌 Bản tin hôm nay - 30/11/2026 (GMT+7) ⛽ Giá xăng giảm 1.382đ",
+                allowAllApps = true
+            )
+        )
+        assertNull(
+            MoneySoundboxService.parseBankTransaction(
+                "🤖Tra Cứu Hằng Ngày - PowerWatch",
+                "📌 Bản tin hôm nay - 30/11/2026 (GMT+7) ⛽ Giá xăng giảm 1.382đ"
+            )
+        )
+
+        // 2. Failed / declined payments must NEVER be announced
+        assertNull(
+            MoneySoundboxService.parseBankTransaction(
+                "Bitget Wallet",
+                "【Bitget Wallet】 Giao dịch bị từ chối: Số dư thẻ không đủ -7.008 đ"
+            )
+        )
+        assertNull(
+            MoneySoundboxService.parseBankTransaction(
+                "Microsoft",
+                "Quan trọng: Bạn chưa thanh toán thành công cho gói đăng ký Microsoft 365 -4.788 đ"
+            )
+        )
+        assertNull(
+            MoneySoundboxService.parseBankTransaction(
+                "Vietcombank",
+                "Chuyển khoản 500,000 VND không thành công do số dư không đủ"
+            )
+        )
+
+        // 3. Real bank notifications must still parse accurately
+        assertTrue(
+            MoneySoundboxService.shouldProcessNotification(
+                pkg = "vn.com.techcombank.bb.app",
+                title = "Techcombank",
+                body = "- VND 200,000: Tài khoản: 6826102003\nSố dư: VND 1,066,521",
+                allowAllApps = true
+            )
+        )
+        val tcb = MoneySoundboxService.parseBankTransaction(
+            "Techcombank",
+            "- VND 200,000: Tài khoản: 6826102003\nSố dư: VND 1,066,521"
+        )
+        assertNotNull(tcb)
+        assertEquals(BankTxDirection.OUTGOING, tcb!!.direction)
+        assertEquals(200_000L, tcb.amount)
+
+        val mb = MoneySoundboxService.parseBankTransaction("MB Bank", "TK 9999xxxx +150,000 VND")
+        assertNotNull(mb)
+        assertEquals(BankTxDirection.INCOMING, mb!!.direction)
+        assertEquals(150_000L, mb.amount)
     }
 }
 
