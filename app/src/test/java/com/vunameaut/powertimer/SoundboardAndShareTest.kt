@@ -223,5 +223,17 @@ class SoundboardAndShareTest {
         assertEquals(BankTxDirection.INCOMING, mb!!.direction)
         assertEquals(150_000L, mb.amount)
     }
+
+    @Test
+    fun netscapeCookieConverter_formatsFacebookCookieHeaderForYtDlp() {
+        val raw = "c_user=1000123456789; xs=42%3AabcDEF%3A2%3A1700000000; datr=xyz123"
+        val netscape = DirectVideoExtractor.convertCookieHeaderToNetscape(raw, VideoPlatform.FACEBOOK)
+        assertTrue(netscape.startsWith("# Netscape HTTP Cookie File"))
+        assertTrue(netscape.contains(".facebook.com\tTRUE\t/\tTRUE\t2147483647\tc_user\t1000123456789"))
+        assertTrue(netscape.contains(".facebook.com\tTRUE\t/\tTRUE\t2147483647\txs\t42%3AabcDEF%3A2%3A1700000000"))
+
+        // Already Netscape formatted should pass through untouched
+        assertEquals(netscape.trim(), DirectVideoExtractor.convertCookieHeaderToNetscape(netscape, VideoPlatform.FACEBOOK))
+    }
 }
 

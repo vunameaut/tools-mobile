@@ -669,9 +669,10 @@ class VideoDownloadService : Service() {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             }
+            val netscapeCookies = DirectVideoExtractor.convertCookieHeaderToNetscape(cookie, platform)
             val payload = JSONObject().apply {
                 put("url", url)
-                if (cookie.isNotBlank()) put("cookies", cookie)
+                if (netscapeCookies.isNotBlank()) put("cookies", netscapeCookies)
             }.toString()
             conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
             if (conn.responseCode !in 200..299) return null
