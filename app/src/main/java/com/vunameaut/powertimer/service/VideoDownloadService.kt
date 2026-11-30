@@ -662,21 +662,40 @@ class VideoDownloadService : Service() {
     ): ExtractedVideo? {
         return try {
             val baseUrl = DirectVideoExtractor.getServerUrl(applicationContext)
-            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 20000
-                readTimeout = 25000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-            }
             val netscapeCookies = DirectVideoExtractor.convertCookieHeaderToNetscape(cookie, platform)
-            val payload = JSONObject().apply {
-                put("url", url)
-                if (netscapeCookies.isNotBlank()) put("cookies", netscapeCookies)
-            }.toString()
-            conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
-            if (conn.responseCode !in 200..299) return null
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            fun postFallback(includeCookies: Boolean): Pair<Int, String> {
+                val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 20000
+                    readTimeout = 25000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                }
+                val payload = JSONObject().apply {
+                    put("url", url)
+                    if (includeCookies && netscapeCookies.isNotBlank()) put("cookies", netscapeCookies)
+                }.toString()
+                conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                val body = if (code in 200..299) {
+                    conn.inputStream.bufferedReader().use { it.readText() }
+                } else {
+                    conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                }
+                return code to body
+            }
+            var response = postFallback(includeCookies = true)
+            if (response.first !in 200..299 &&
+                netscapeCookies.isNotBlank() &&
+                (response.second.contains("Netscape", ignoreCase = true) ||
+                    response.second.contains("cookies file", ignoreCase = true) ||
+                    response.second.contains("cookie file", ignoreCase = true) ||
+                    response.second.contains("/tmp/", ignoreCase = true))
+            ) {
+                response = postFallback(includeCookies = false)
+            }
+            if (response.first !in 200..299) return null
+            val body = response.second
             val json = JSONObject(body)
             val directUrl = json.optString("direct_url")
             val rawDlUrl = json.optString("download_url")
