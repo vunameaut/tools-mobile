@@ -121,13 +121,18 @@ object DirectVideoExtractor {
             .apply()
     }
 
-    fun hasPlatformLogin(context: Context, platform: VideoPlatform): Boolean {
-        val cookie = getPlatformCookie(context, platform)
+    fun isAuthenticatedSessionCookie(platform: VideoPlatform, cookie: String): Boolean {
+        val c = cookie.trim()
+        if (c.isBlank()) return false
         return when (platform) {
-            VideoPlatform.FACEBOOK -> cookie.contains("c_user=") && cookie.contains("xs=")
-            VideoPlatform.INSTAGRAM -> cookie.contains("sessionid=")
-            else -> cookie.isNotBlank()
+            VideoPlatform.FACEBOOK -> c.contains("c_user=") && c.contains("xs=")
+            VideoPlatform.INSTAGRAM -> c.contains("sessionid=")
+            else -> true
         }
+    }
+
+    fun hasPlatformLogin(context: Context, platform: VideoPlatform): Boolean {
+        return isAuthenticatedSessionCookie(platform, getPlatformCookie(context, platform))
     }
 
     fun clearPlatformCookie(context: Context, platform: VideoPlatform) {
@@ -198,18 +203,24 @@ object DirectVideoExtractor {
         }
 
         val cookie = getPlatformCookie(context, platform)
+        val hasValidSession = isAuthenticatedSessionCookie(platform, cookie)
+        val effectiveUrl = if (platform == VideoPlatform.FACEBOOK && cleanUrl.contains("/share/")) {
+            resolveFacebookShareCanonicalUrl(cleanUrl, if (hasValidSession) cookie else "")
+        } else {
+            cleanUrl
+        }
         val preferOnDevice = isPreferOnDevice(context)
 
         suspend fun tryOnDevice(): ExtractedVideo? {
             onStatusUpdate("Đang trích xuất nhanh (${platform.displayName})...")
             return try {
                 val direct = when (platform) {
-                    VideoPlatform.TIKTOK -> extractTikTokDirect(cleanUrl, cookie, context)
-                    VideoPlatform.FACEBOOK -> extractFacebookDirect(cleanUrl, cookie, context)
-                    VideoPlatform.INSTAGRAM -> extractInstagramDirect(cleanUrl, cookie, context)
-                    VideoPlatform.TWITTER -> extractTwitterDirect(cleanUrl)
-                    VideoPlatform.YOUTUBE -> extractYouTubeDirect(cleanUrl)
-                    VideoPlatform.THREADS -> extractThreadsDirect(cleanUrl)
+                    VideoPlatform.TIKTOK -> extractTikTokDirect(effectiveUrl, cookie, context)
+                    VideoPlatform.FACEBOOK -> extractFacebookDirect(effectiveUrl, cookie, context)
+                    VideoPlatform.INSTAGRAM -> extractInstagramDirect(effectiveUrl, cookie, context)
+                    VideoPlatform.TWITTER -> extractTwitterDirect(effectiveUrl)
+                    VideoPlatform.YOUTUBE -> extractYouTubeDirect(effectiveUrl)
+                    VideoPlatform.THREADS -> extractThreadsDirect(effectiveUrl)
                     else -> null
                 }
                 if (direct != null && (direct.downloadUrl.startsWith("http") || direct.mediaItems.isNotEmpty())) {
@@ -221,16 +232,20 @@ object DirectVideoExtractor {
                 errors.add(loginEx.message ?: "Cần đăng nhập Story")
                 null
             } catch (e: Throwable) {
-                Log.w(TAG, "On-Device direct extractor failed for $cleanUrl: ${e.message}")
+                Log.w(TAG, "On-Device direct extractor failed for $effectiveUrl: ${e.message}")
                 errors.add("Direct: ${e.message}")
                 null
             }
         }
 
         suspend fun tryServerApi(): ExtractedVideo? {
+            if (loginRequiredError != null && !hasValidSession) {
+                return null
+            }
             onStatusUpdate("Đang gọi Server API (${platform.displayName})...")
             return try {
-                val serverResult = extractViaServerApi(context, cleanUrl, platform, cookie)
+                val serverCookie = if (hasValidSession) cookie else ""
+                val serverResult = extractViaServerApi(context, effectiveUrl, platform, serverCookie)
                 if (serverResult != null && (serverResult.downloadUrl.startsWith("http") || serverResult.mediaItems.isNotEmpty())) {
                     Log.i(TAG, "Cloud Server API success: ${serverResult.title}")
                     serverResult
@@ -240,7 +255,7 @@ object DirectVideoExtractor {
                 errors.add(loginEx.message ?: "Cần đăng nhập Story")
                 null
             } catch (e: Throwable) {
-                Log.w(TAG, "Server API failed for $cleanUrl: ${e.message}")
+                Log.w(TAG, "Server API failed for $effectiveUrl: ${e.message}")
                 errors.add("Server API: ${e.message}")
                 null
             }
@@ -834,11 +849,35 @@ object DirectVideoExtractor {
     // ========================================================================
     // TIER 1B: FACEBOOK (Video HD/SD + Story + Multi-Photo Album + Single Photo)
     // ========================================================================
+    /**
+     * Giải mã link chia sẻ Facebook `/share/...` (ví dụ `https://www.facebook.com/share/1EMHh3E2EX/`)
+     * sang URL chuẩn (`/stories/...`, `/reel/...`, `/posts/...`) kể cả khi hop trung gian trỏ qua `login.php?next=...`.
+     */
+    internal fun resolveFacebookShareCanonicalUrl(shareUrl: String, cookie: String = ""): String {
+        val navHeaders = mutableMapOf(
+            "User-Agent" to DESKTOP_UA,
+            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Sec-Fetch-Dest" to "document",
+            "Sec-Fetch-Mode" to "navigate"
+        )
+        if (cookie.isNotBlank()) {
+            navHeaders["Cookie"] = cookie
+        }
+        val res = runCatching { fetchUrlFollowingRedirects(shareUrl, navHeaders, maxRedirects = 6) }.getOrNull()
+        val resolved = res?.finalUrl?.let { unwrapLoginRedirectUrl(it) }.orEmpty()
+        return if (resolved.startsWith("http") && !resolved.contains("/login.php")) {
+            resolved
+        } else {
+            unwrapLoginRedirectUrl(shareUrl)
+        }
+    }
+
     internal suspend fun extractFacebookDirect(
         url: String,
         cookie: String = "",
         context: Context? = null
     ): ExtractedVideo? {
+        val hasValidSession = isAuthenticatedSessionCookie(VideoPlatform.FACEBOOK, cookie)
         val navHeaders = mutableMapOf(
             "User-Agent" to DESKTOP_UA,
             "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
@@ -869,7 +908,16 @@ object DirectVideoExtractor {
         )
 
         val resolved = fetchUrlFollowingRedirects(url, navHeaders)
-        val finalUrl = resolved.finalUrl
+        var finalUrl = unwrapLoginRedirectUrl(resolved.finalUrl)
+        var initialHtml = resolved.body
+        // Nếu hop /share/... vừa nãy bị bật qua login.php?next=... dù đã có Cookie đăng nhập -> fetch lại thẳng finalUrl với Cookie!
+        if (resolved.redirectedToLogin && hasValidSession && !finalUrl.contains("/login.php")) {
+            val directRetry = runCatching { fetchUrlFollowingRedirects(finalUrl, navHeaders) }.getOrNull()
+            if (directRetry != null && directRetry.body.isNotBlank()) {
+                finalUrl = unwrapLoginRedirectUrl(directRetry.finalUrl)
+                initialHtml = directRetry.body
+            }
+        }
         val isStoryUrl = finalUrl.contains("/stories/") || url.contains("/stories/")
 
         // Nếu là Story và có mã định danh thẻ Story cụ thể trên URL, ưu tiên tìm trong phân đoạn của Story đó
@@ -896,7 +944,7 @@ object DirectVideoExtractor {
         for (attempt in 0..1) {
             if (attempt == 1 && isStoryUrl) break // plugins/video.php không áp dụng cho /stories/
             val html = if (attempt == 0) {
-                resolved.body
+                initialHtml
             } else {
                 runCatching { fetchUrlFollowingRedirects(pluginUrl, navHeaders).body }.getOrDefault("")
             }
@@ -984,15 +1032,15 @@ object DirectVideoExtractor {
             }
         }
 
-        // Nếu là Story và người dùng đã đăng nhập Cookie, thử dùng Headless WebView trên thiết bị để bắt link Story
-        if (isStoryUrl && cookie.isNotBlank() && context != null) {
+        // Nếu là Story và người dùng đã đăng nhập Cookie hợp lệ (c_user + xs), dùng Headless WebView trên thiết bị để bắt link Story
+        if (isStoryUrl && hasValidSession && context != null) {
             val webViewExtracted = extractStoryViaWebView(context, finalUrl, VideoPlatform.FACEBOOK, dlHeaders)
             if (webViewExtracted != null) {
                 return webViewExtracted
             }
         }
 
-        // Nếu là Story (hoặc bị chuyển hướng sang login.php) mà chưa có Cookie đăng nhập
+        // Nếu là Story (hoặc bị chuyển hướng sang login.php) mà chưa có Cookie phiên hợp lệ -> yêu cầu đăng nhập 1 chạm
         if (isStoryUrl || resolved.redirectedToLogin) {
             throw StoryLoginRequiredException(
                 platform = VideoPlatform.FACEBOOK,
@@ -2013,31 +2061,199 @@ object DirectVideoExtractor {
                 cookieManager.setAcceptCookie(true)
                 cookieManager.setAcceptThirdPartyCookies(webView, true)
 
-                // Đồng bộ Cookie đã lưu vào CookieManager để mọi XHR/GraphQL của Facebook/IG Story đều có phiên đăng nhập
+                // Đồng bộ Cookie đã lưu vào CookieManager cho cả www & m.facebook.com để mọi XHR/GraphQL đều có phiên đăng nhập
                 val rawCookieHeader = dlHeaders["Cookie"].orEmpty()
                 if (rawCookieHeader.isNotBlank()) {
-                    val cookieDomain = when (platform) {
-                        VideoPlatform.FACEBOOK -> "https://www.facebook.com"
-                        VideoPlatform.INSTAGRAM -> "https://www.instagram.com"
-                        VideoPlatform.TIKTOK -> "https://www.tiktok.com"
-                        else -> null
+                    val cookieDomains = when (platform) {
+                        VideoPlatform.FACEBOOK -> listOf("https://www.facebook.com", "https://m.facebook.com", "https://mbasic.facebook.com")
+                        VideoPlatform.INSTAGRAM -> listOf("https://www.instagram.com")
+                        VideoPlatform.TIKTOK -> listOf("https://www.tiktok.com")
+                        else -> emptyList()
                     }
-                    if (cookieDomain != null) {
+                    for (domainUrl in cookieDomains) {
                         rawCookieHeader.split(";").forEach { pair ->
                             val cleanPair = pair.trim()
                             if (cleanPair.contains("=")) {
-                                cookieManager.setCookie(cookieDomain, "$cleanPair; path=/; Secure")
+                                cookieManager.setCookie(domainUrl, "$cleanPair; path=/; Secure")
                             }
                         }
-                        cookieManager.flush()
                     }
+                    cookieManager.flush()
                 }
 
                 webView.settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
                     mediaPlaybackRequiresUserGesture = false
-                    userAgentString = DESKTOP_UA
+                    // Giữ đồng bộ UA với StoryWebViewLoginDialog đối với Facebook/IG để không bị Facebook đá session
+                    userAgentString = if (platform == VideoPlatform.FACEBOOK || platform == VideoPlatform.INSTAGRAM) {
+                        android.webkit.WebSettings.getDefaultUserAgent(context.applicationContext)
+                            .replace("; wv", "")
+                            .replace("Version/4.0 ", "")
+                    } else {
+                        DESKTOP_UA
+                    }
+                }
+
+                val pollOffsetsMs = longArrayOf(1400L, 2800L, 4800L, 7500L, 10500L)
+                fun scheduleStoryDomInspection(attemptIdx: Int) {
+                    if (completed || attemptIdx >= pollOffsetsMs.size) return
+                    val delayMs = if (attemptIdx == 0) pollOffsetsMs[0] else (pollOffsetsMs[attemptIdx] - pollOffsetsMs[attemptIdx - 1])
+                    mainHandler.postDelayed({
+                        if (completed) return@postDelayed
+                        val isFinalAttempt = (attemptIdx == pollOffsetsMs.lastIndex)
+                        val js = """
+                            (function() {
+                                try {
+                                    // Tự động bấm nút "Xem tin" / "View story" nếu Facebook hiển thị màn che trước khi phát Story
+                                    var btns = Array.from(document.querySelectorAll('div[role="button"], button, a[role="button"]'));
+                                    for (var b = 0; b < btns.length; b++) {
+                                        var txt = (btns[b].innerText || '').trim().toLowerCase();
+                                        if (txt === 'view story' || txt === 'xem tin' || txt === 'xem story' || txt === 'watch story') {
+                                            btns[b].click();
+                                        }
+                                    }
+                                    var vidEl = document.querySelector('video');
+                                    if (vidEl && vidEl.paused) {
+                                        vidEl.muted = true;
+                                        var p = vidEl.play && vidEl.play();
+                                        if (p && p.catch) p.catch(function(){});
+                                    }
+                                    var univ = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__');
+                                    if (univ && univ.textContent && univ.textContent.indexOf('"imagePost"') >= 0) {
+                                        var data = JSON.parse(univ.textContent);
+                                        var scope = data && data['__DEFAULT_SCOPE__'];
+                                        var detail = scope && (scope['webapp.video-detail'] || scope['webapp.photo-detail']);
+                                        var imgs = detail && detail.itemInfo && detail.itemInfo.itemStruct && detail.itemInfo.itemStruct.imagePost && detail.itemInfo.itemStruct.imagePost.images;
+                                        if (imgs && imgs.length > 0) {
+                                            var urls = imgs.map(function(x) {
+                                                var list = x && x.imageURL && x.imageURL.urlList || [];
+                                                return list.find(function(u){ return u.indexOf('.jpeg') >= 0 || u.indexOf('.jpg') >= 0; }) || list[0] || '';
+                                            }).filter(function(u){ return u.indexOf('http') === 0; });
+                                            if (urls.length > 0) return 'IMAGES:' + JSON.stringify(urls);
+                                        }
+                                    }
+                                } catch (e) {}
+                                var v = document.querySelector('video');
+                                if (v) {
+                                    var vSrc = v.currentSrc || v.src || '';
+                                    if (vSrc.indexOf('http') === 0) return 'VIDEO:' + vSrc;
+                                }
+                                var srcEl = document.querySelector('video source');
+                                if (srcEl && srcEl.src && srcEl.src.indexOf('http') === 0) return 'VIDEO:' + srcEl.src;
+                                var html = document.documentElement.innerHTML;
+                                var m = html.match(/"playable_url_quality_hd"\s*:\s*"([^"]+)"/) ||
+                                        html.match(/"browser_native_hd_url"\s*:\s*"([^"]+)"/) ||
+                                        html.match(/"playable_url"\s*:\s*"([^"]+)"/) ||
+                                        html.match(/"progressive_url"\s*:\s*"(https?:[^"]+fbcdn\.net[^"]+)"/) ||
+                                        html.match(/"video_versions"\s*:\s*\[\{[^}]*"url"\s*:\s*"([^"]+)"/) ||
+                                        html.match(/"playAddr"\s*:\s*"(https?:[^"]+)"/) ||
+                                        html.match(/"PlayAddr"\s*:\s*\{[^}]*?"UrlList"\s*:\s*\[\s*"(https?:[^"]+)"/);
+                                if (m && m[1]) return 'VIDEO:' + m[1];
+                                var imgs = Array.from(document.querySelectorAll('img')).filter(function(i) {
+                                    var s = i.src || '';
+                                    if (i.naturalWidth < 400 || s.indexOf('http') !== 0) return false;
+                                    if (s.indexOf('avt') >= 0 || s.indexOf('t1.30497-1') >= 0 || s.indexOf('t39.30808-1') >= 0) return false;
+                                    return true;
+                                });
+                                if (imgs.length > 1) return 'IMAGES:' + JSON.stringify(Array.from(new Set(imgs.map(function(i){ return i.src; }))));
+                                if (imgs.length === 1) return 'IMAGE:' + imgs[0].src;
+                                return '';
+                            })();
+                        """.trimIndent()
+                        webView.evaluateJavascript(js) { rawResult ->
+                            val unquoted = rawResult?.trim('"')?.let { unescapeJsonString(it) }.orEmpty()
+                            val mergedHeaders = dlHeaders.toMutableMap()
+                            if (platform == VideoPlatform.TIKTOK) {
+                                val wvCookie = runCatching { CookieManager.getInstance().getCookie("https://www.tiktok.com") }.getOrNull()
+                                if (!wvCookie.isNullOrBlank()) mergedHeaders["Cookie"] = wvCookie
+                            }
+                            when {
+                                unquoted.startsWith("IMAGES:") -> {
+                                    val arrStr = unquoted.removePrefix("IMAGES:")
+                                    val itemsList = runCatching {
+                                        val arr = JSONArray(arrStr)
+                                        buildList {
+                                            for (i in 0 until arr.length()) {
+                                                val u = decodeHtmlEntities(arr.optString(i))
+                                                if (u.startsWith("http")) {
+                                                    add(
+                                                        ExtractedMediaItem(
+                                                            url = u,
+                                                            mediaType = MediaType.IMAGE,
+                                                            ext = "jpg",
+                                                            titleSuffix = "Anh_${i + 1}",
+                                                            headers = mapOf("User-Agent" to DESKTOP_UA)
+                                                        )
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }.getOrDefault(emptyList())
+                                    if (itemsList.isNotEmpty()) {
+                                        finish(
+                                            ExtractedVideo(
+                                                sourceUrl = storyUrl,
+                                                downloadUrl = itemsList.first().url,
+                                                title = "${platform.displayName}_Photos_${System.currentTimeMillis() / 1000}",
+                                                thumbnailUrl = itemsList.first().url,
+                                                headers = mapOf("User-Agent" to DESKTOP_UA),
+                                                platform = platform,
+                                                engineUsed = "WebView Photo Slideshow (${itemsList.size} ảnh)",
+                                                mediaType = MediaType.IMAGE,
+                                                mediaItems = itemsList
+                                            )
+                                        )
+                                    } else if (isFinalAttempt) finish(null) else scheduleStoryDomInspection(attemptIdx + 1)
+                                }
+                                unquoted.startsWith("VIDEO:") -> {
+                                    val vUrl = decodeHtmlEntities(unquoted.removePrefix("VIDEO:"))
+                                    if (vUrl.startsWith("http")) {
+                                        finish(
+                                            ExtractedVideo(
+                                                sourceUrl = storyUrl,
+                                                downloadUrl = vUrl,
+                                                title = "${platform.displayName}_Story_${System.currentTimeMillis() / 1000}",
+                                                headers = mergedHeaders,
+                                                platform = platform,
+                                                engineUsed = "WebView Story Direct",
+                                                mediaType = MediaType.VIDEO,
+                                                formats = buildDefaultFormats(vUrl, vUrl, null, mergedHeaders, MediaType.VIDEO)
+                                            )
+                                        )
+                                    } else if (isFinalAttempt) finish(null) else scheduleStoryDomInspection(attemptIdx + 1)
+                                }
+                                unquoted.startsWith("IMAGE:") -> {
+                                    val imgUrl = decodeHtmlEntities(unquoted.removePrefix("IMAGE:"))
+                                    if (imgUrl.startsWith("http")) {
+                                        val item = ExtractedMediaItem(
+                                            url = imgUrl,
+                                            mediaType = MediaType.IMAGE,
+                                            ext = "jpg",
+                                            titleSuffix = "Story_1",
+                                            headers = mergedHeaders
+                                        )
+                                        finish(
+                                            ExtractedVideo(
+                                                sourceUrl = storyUrl,
+                                                downloadUrl = imgUrl,
+                                                title = "${platform.displayName}_Story_${System.currentTimeMillis() / 1000}",
+                                                thumbnailUrl = imgUrl,
+                                                headers = mergedHeaders,
+                                                platform = platform,
+                                                engineUsed = "WebView Story Photo",
+                                                mediaType = MediaType.IMAGE,
+                                                mediaItems = listOf(item)
+                                            )
+                                        )
+                                    } else if (isFinalAttempt) finish(null) else scheduleStoryDomInspection(attemptIdx + 1)
+                                }
+                                else -> {
+                                    if (isFinalAttempt) finish(null) else scheduleStoryDomInspection(attemptIdx + 1)
+                                }
+                            }
+                        }
+                    }, delayMs)
                 }
 
                 webView.webViewClient = object : WebViewClient() {
@@ -2087,137 +2303,7 @@ object DirectVideoExtractor {
 
                     override fun onPageFinished(view: WebView?, loadedUrl: String?) {
                         super.onPageFinished(view, loadedUrl)
-                        mainHandler.postDelayed({
-                            if (completed) return@postDelayed
-                            val js = """
-                                (function() {
-                                    try {
-                                        var univ = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__');
-                                        if (univ && univ.textContent && univ.textContent.indexOf('"imagePost"') >= 0) {
-                                            var data = JSON.parse(univ.textContent);
-                                            var scope = data && data['__DEFAULT_SCOPE__'];
-                                            var detail = scope && (scope['webapp.video-detail'] || scope['webapp.photo-detail']);
-                                            var imgs = detail && detail.itemInfo && detail.itemInfo.itemStruct && detail.itemInfo.itemStruct.imagePost && detail.itemInfo.itemStruct.imagePost.images;
-                                            if (imgs && imgs.length > 0) {
-                                                var urls = imgs.map(function(x) {
-                                                    var list = x && x.imageURL && x.imageURL.urlList || [];
-                                                    return list.find(function(u){ return u.indexOf('.jpeg') >= 0 || u.indexOf('.jpg') >= 0; }) || list[0] || '';
-                                                }).filter(function(u){ return u.indexOf('http') === 0; });
-                                                if (urls.length > 0) return 'IMAGES:' + JSON.stringify(urls);
-                                            }
-                                        }
-                                    } catch (e) {}
-                                    var v = document.querySelector('video');
-                                    if (v && v.src && v.src.indexOf('http') === 0) return 'VIDEO:' + v.src;
-                                    var srcEl = document.querySelector('video source');
-                                    if (srcEl && srcEl.src && srcEl.src.indexOf('http') === 0) return 'VIDEO:' + srcEl.src;
-                                    var html = document.documentElement.innerHTML;
-                                    var m = html.match(/"playable_url_quality_hd"\s*:\s*"([^"]+)"/) ||
-                                            html.match(/"browser_native_hd_url"\s*:\s*"([^"]+)"/) ||
-                                            html.match(/"playable_url"\s*:\s*"([^"]+)"/) ||
-                                            html.match(/"video_versions"\s*:\s*\[\{[^}]*"url"\s*:\s*"([^"]+)"/) ||
-                                            html.match(/"playAddr"\s*:\s*"(https?:[^"]+)"/) ||
-                                            html.match(/"PlayAddr"\s*:\s*\{[^}]*?"UrlList"\s*:\s*\[\s*"(https?:[^"]+)"/);
-                                    if (m && m[1]) return 'VIDEO:' + m[1];
-                                    var imgs = Array.from(document.querySelectorAll('img')).filter(function(i) {
-                                        return i.naturalWidth >= 400 && i.src && i.src.indexOf('http') === 0 && i.src.indexOf('avt') < 0;
-                                    });
-                                    if (imgs.length > 1) return 'IMAGES:' + JSON.stringify(Array.from(new Set(imgs.map(function(i){ return i.src; }))));
-                                    if (imgs.length === 1) return 'IMAGE:' + imgs[0].src;
-                                    return '';
-                                })();
-                            """.trimIndent()
-                            webView.evaluateJavascript(js) { rawResult ->
-                                val unquoted = rawResult?.trim('"')?.let { unescapeJsonString(it) }.orEmpty()
-                                val mergedHeaders = dlHeaders.toMutableMap()
-                                if (platform == VideoPlatform.TIKTOK) {
-                                    val wvCookie = runCatching { CookieManager.getInstance().getCookie("https://www.tiktok.com") }.getOrNull()
-                                    if (!wvCookie.isNullOrBlank()) mergedHeaders["Cookie"] = wvCookie
-                                }
-                                when {
-                                    unquoted.startsWith("IMAGES:") -> {
-                                        val arrStr = unquoted.removePrefix("IMAGES:")
-                                        val itemsList = runCatching {
-                                            val arr = JSONArray(arrStr)
-                                            buildList {
-                                                for (i in 0 until arr.length()) {
-                                                    val u = decodeHtmlEntities(arr.optString(i))
-                                                    if (u.startsWith("http")) {
-                                                        add(
-                                                            ExtractedMediaItem(
-                                                                url = u,
-                                                                mediaType = MediaType.IMAGE,
-                                                                ext = "jpg",
-                                                                titleSuffix = "Anh_${i + 1}",
-                                                                headers = mapOf("User-Agent" to DESKTOP_UA)
-                                                            )
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }.getOrDefault(emptyList())
-                                        if (itemsList.isNotEmpty()) {
-                                            finish(
-                                                ExtractedVideo(
-                                                    sourceUrl = storyUrl,
-                                                    downloadUrl = itemsList.first().url,
-                                                    title = "${platform.displayName}_Photos_${System.currentTimeMillis() / 1000}",
-                                                    thumbnailUrl = itemsList.first().url,
-                                                    headers = mapOf("User-Agent" to DESKTOP_UA),
-                                                    platform = platform,
-                                                    engineUsed = "WebView Photo Slideshow (${itemsList.size} ảnh)",
-                                                    mediaType = MediaType.IMAGE,
-                                                    mediaItems = itemsList
-                                                )
-                                            )
-                                        } else finish(null)
-                                    }
-                                    unquoted.startsWith("VIDEO:") -> {
-                                        val vUrl = decodeHtmlEntities(unquoted.removePrefix("VIDEO:"))
-                                        if (vUrl.startsWith("http")) {
-                                            finish(
-                                                ExtractedVideo(
-                                                    sourceUrl = storyUrl,
-                                                    downloadUrl = vUrl,
-                                                    title = "${platform.displayName}_Story_${System.currentTimeMillis() / 1000}",
-                                                    headers = mergedHeaders,
-                                                    platform = platform,
-                                                    engineUsed = "WebView Story Direct",
-                                                    mediaType = MediaType.VIDEO,
-                                                    formats = buildDefaultFormats(vUrl, vUrl, null, mergedHeaders, MediaType.VIDEO)
-                                                )
-                                            )
-                                        } else finish(null)
-                                    }
-                                    unquoted.startsWith("IMAGE:") -> {
-                                        val imgUrl = decodeHtmlEntities(unquoted.removePrefix("IMAGE:"))
-                                        if (imgUrl.startsWith("http")) {
-                                            val item = ExtractedMediaItem(
-                                                url = imgUrl,
-                                                mediaType = MediaType.IMAGE,
-                                                ext = "jpg",
-                                                titleSuffix = "Story_1",
-                                                headers = mergedHeaders
-                                            )
-                                            finish(
-                                                ExtractedVideo(
-                                                    sourceUrl = storyUrl,
-                                                    downloadUrl = imgUrl,
-                                                    title = "${platform.displayName}_Story_${System.currentTimeMillis() / 1000}",
-                                                    thumbnailUrl = imgUrl,
-                                                    headers = mergedHeaders,
-                                                    platform = platform,
-                                                    engineUsed = "WebView Story Photo",
-                                                    mediaType = MediaType.IMAGE,
-                                                    mediaItems = listOf(item)
-                                                )
-                                            )
-                                        } else finish(null)
-                                    }
-                                    else -> finish(null)
-                                }
-                            }
-                        }, 2200L)
+                        scheduleStoryDomInspection(0)
                     }
                 }
 

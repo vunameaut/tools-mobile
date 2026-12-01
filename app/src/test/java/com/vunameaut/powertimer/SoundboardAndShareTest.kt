@@ -235,5 +235,16 @@ class SoundboardAndShareTest {
         // Already Netscape formatted should pass through untouched
         assertEquals(netscape.trim(), DirectVideoExtractor.convertCookieHeaderToNetscape(netscape, VideoPlatform.FACEBOOK))
     }
+
+    @Test
+    fun facebookSessionValidation_rejectsGuestCookiesAndShareUrlCanonicalizesToStories() {
+        // Guest cookies (datr/fr without c_user+xs) must NOT be treated as authenticated login
+        assertFalse(DirectVideoExtractor.isAuthenticatedSessionCookie(VideoPlatform.FACEBOOK, "datr=xyz; fr=abc; sb=123"))
+        assertTrue(DirectVideoExtractor.isAuthenticatedSessionCookie(VideoPlatform.FACEBOOK, "datr=xyz; c_user=10001; xs=secret"))
+
+        // Unwrapping login.php?next=.../stories/... produces canonical story URL
+        val resolved = DirectVideoExtractor.resolveFacebookShareCanonicalUrl("https://www.facebook.com/share/1EMHh3E2EX/")
+        assertTrue("Expected resolved URL to point to facebook.com/stories/..., got: $resolved", resolved.contains("/stories/"))
+    }
 }
 
