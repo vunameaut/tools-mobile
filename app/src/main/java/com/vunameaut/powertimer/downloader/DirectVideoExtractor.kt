@@ -11,6 +11,9 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -44,6 +47,10 @@ object DirectVideoExtractor {
     private const val KEY_PREFER_ON_DEVICE = "prefer_on_device"
     private const val KEY_DOWNLOAD_PREF = "download_preference"
     private const val KEY_COOKIE_PREFIX = "cookie_platform_"
+    private const val KEY_COOKIE_EXPIRED_PREFIX = "cookie_expired_platform_"
+
+    private val _sessionStateVersion = MutableStateFlow(0)
+    val sessionStateVersion: StateFlow<Int> = _sessionStateVersion.asStateFlow()
 
     fun getServerUrl(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -118,7 +125,27 @@ object DirectVideoExtractor {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString("$KEY_COOKIE_PREFIX${platform.name}", cookie.trim())
+            .putBoolean("$KEY_COOKIE_EXPIRED_PREFIX${platform.name}", false)
             .apply()
+        _sessionStateVersion.value += 1
+    }
+
+    fun isPlatformSessionExpired(context: Context, platform: VideoPlatform): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean("$KEY_COOKIE_EXPIRED_PREFIX${platform.name}", false)
+    }
+
+    /**
+     * Đánh dấu phiên đăng nhập của nền tảng (FB/IG) đã bị đăng xuất (ví dụ vừa đổi mật khẩu hoặc hết hạn),
+     * đồng thời xoá cookie cũ để UI lập tức cảnh báo "Tài khoản đã bị đăng xuất".
+     */
+    fun markPlatformSessionExpired(context: Context, platform: VideoPlatform) {
+        clearPlatformCookie(context, platform, keepExpiredFlag = true)
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("$KEY_COOKIE_EXPIRED_PREFIX${platform.name}", true)
+            .apply()
+        _sessionStateVersion.value += 1
     }
 
     fun isAuthenticatedSessionCookie(platform: VideoPlatform, cookie: String): Boolean {
@@ -132,22 +159,81 @@ object DirectVideoExtractor {
     }
 
     fun hasPlatformLogin(context: Context, platform: VideoPlatform): Boolean {
+        if (isPlatformSessionExpired(context, platform)) return false
         return isAuthenticatedSessionCookie(platform, getPlatformCookie(context, platform))
     }
 
-    fun clearPlatformCookie(context: Context, platform: VideoPlatform) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    /**
+     * Kiểm tra chủ động xem phiên đăng nhập Facebook / Instagram đã lưu còn hiệu lực hay đã bị đăng xuất
+     * (ví dụ người dùng vừa đổi mật khẩu trên máy khác). Nếu đã bị đá ra /login.php -> tự động đánh dấu hết phiên.
+     */
+    suspend fun verifyActiveSessions(context: Context) = withContext(Dispatchers.IO) {
+        val platformsToCheck = listOf(VideoPlatform.FACEBOOK, VideoPlatform.INSTAGRAM)
+        for (platform in platformsToCheck) {
+            if (!hasPlatformLogin(context, platform)) continue
+            val cookie = getPlatformCookie(context, platform)
+            if (!isAuthenticatedSessionCookie(platform, cookie)) continue
+            val checkUrl = when (platform) {
+                VideoPlatform.FACEBOOK -> "https://www.facebook.com/me"
+                VideoPlatform.INSTAGRAM -> "https://www.instagram.com/accounts/edit/"
+                else -> continue
+            }
+            val loggedOut = isSessionRedirectingToLogin(checkUrl, cookie)
+            if (loggedOut) {
+                Log.w(TAG, "${platform.displayName} saved session is logged out / expired!")
+                markPlatformSessionExpired(context, platform)
+            }
+        }
+    }
+
+    internal fun isSessionRedirectingToLogin(checkUrl: String, cookie: String): Boolean {
+        return try {
+            val conn = (URL(checkUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                requestMethod = "GET"
+                connectTimeout = 8000
+                readTimeout = 8000
+                setRequestProperty("User-Agent", DESKTOP_UA)
+                setRequestProperty("Cookie", cookie)
+                setRequestProperty("Accept", "text/html,application/xhtml+xml")
+            }
+            val code = conn.responseCode
+            val location = conn.getHeaderField("Location").orEmpty()
+            conn.disconnect()
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                isLoginOrCheckpointUrl(location)
+            } else {
+                false
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    internal fun isLoginOrCheckpointUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains("/login.php") ||
+            lower.contains("/login/") ||
+            lower.contains("/accounts/login") ||
+            lower.contains("/checkpoint/")
+    }
+
+    fun clearPlatformCookie(context: Context, platform: VideoPlatform, keepExpiredFlag: Boolean = false) {
+        val editor = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .remove("$KEY_COOKIE_PREFIX${platform.name}")
-            .apply()
+        if (!keepExpiredFlag) {
+            editor.putBoolean("$KEY_COOKIE_EXPIRED_PREFIX${platform.name}", false)
+        }
+        editor.apply()
         runCatching {
             val cm = CookieManager.getInstance()
-            val domain = when (platform) {
-                VideoPlatform.FACEBOOK -> "https://www.facebook.com"
-                VideoPlatform.INSTAGRAM -> "https://www.instagram.com"
-                else -> null
+            val domains = when (platform) {
+                VideoPlatform.FACEBOOK -> listOf("https://www.facebook.com", "https://m.facebook.com", "https://mbasic.facebook.com")
+                VideoPlatform.INSTAGRAM -> listOf("https://www.instagram.com")
+                else -> emptyList()
             }
-            if (domain != null) {
+            for (domain in domains) {
                 val existing = cm.getCookie(domain).orEmpty()
                 existing.split(";").forEach { part ->
                     val name = part.substringBefore("=").trim()
@@ -155,9 +241,10 @@ object DirectVideoExtractor {
                         cm.setCookie(domain, "$name=; Max-Age=0; path=/")
                     }
                 }
-                cm.flush()
             }
+            cm.flush()
         }
+        _sessionStateVersion.value += 1
     }
 
     /**
@@ -1040,11 +1127,17 @@ object DirectVideoExtractor {
             }
         }
 
-        // Nếu là Story (hoặc bị chuyển hướng sang login.php) mà chưa có Cookie phiên hợp lệ -> yêu cầu đăng nhập 1 chạm
+        // Nếu là Story (hoặc bị chuyển hướng sang login.php):
+        // - Nếu trước đó đã có Cookie hợp lệ (c_user + xs) mà vẫn bị đá ra login.php -> Phiên đã bị đăng xuất (đổi mật khẩu / hết hạn)!
         if (isStoryUrl || resolved.redirectedToLogin) {
+            val wasLoggedOut = hasValidSession && resolved.redirectedToLogin
+            if (wasLoggedOut && context != null) {
+                markPlatformSessionExpired(context, VideoPlatform.FACEBOOK)
+            }
             throw StoryLoginRequiredException(
                 platform = VideoPlatform.FACEBOOK,
-                storyUrl = finalUrl
+                storyUrl = finalUrl,
+                sessionExpired = wasLoggedOut
             )
         }
 
@@ -1891,7 +1984,9 @@ object DirectVideoExtractor {
         }
         if (code !in 200..299) {
             if (respText.contains("login.php") || respText.contains("LOGIN_REQUIRED")) {
-                throw StoryLoginRequiredException(platform, url)
+                val hadSession = isAuthenticatedSessionCookie(platform, cookie)
+                if (hadSession) markPlatformSessionExpired(context, platform)
+                throw StoryLoginRequiredException(platform, url, sessionExpired = hadSession)
             }
             throw IllegalStateException("Server HTTP $code: ${respText.take(160)}")
         }
@@ -1900,7 +1995,9 @@ object DirectVideoExtractor {
         if (!json.optBoolean("success", false)) {
             val detail = json.optString("detail", "Server trả về thất bại")
             if (detail.contains("login.php") || detail.contains("LOGIN_REQUIRED")) {
-                throw StoryLoginRequiredException(platform, url)
+                val hadSession = isAuthenticatedSessionCookie(platform, cookie)
+                if (hadSession) markPlatformSessionExpired(context, platform)
+                throw StoryLoginRequiredException(platform, url, sessionExpired = hadSession)
             }
             throw IllegalStateException(detail)
         }
@@ -2259,7 +2356,10 @@ object DirectVideoExtractor {
                 webView.webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                         val u = request?.url?.toString().orEmpty()
-                        if (u.contains("/login.php") || u.contains("/accounts/login")) {
+                        if (isLoginOrCheckpointUrl(u)) {
+                            if (isAuthenticatedSessionCookie(platform, rawCookieHeader)) {
+                                markPlatformSessionExpired(context, platform)
+                            }
                             finish(null)
                             return true
                         }

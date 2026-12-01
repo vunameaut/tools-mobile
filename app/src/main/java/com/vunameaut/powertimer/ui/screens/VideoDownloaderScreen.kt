@@ -147,10 +147,12 @@ fun VideoDownloaderTool(
 
     LaunchedEffect(Unit) {
         VideoDownloadService.ensureHistoryLoaded(context)
+        DirectVideoExtractor.verifyActiveSessions(context)
     }
 
     val tasks by VideoDownloadService.tasks.collectAsState()
     val pendingShared by VideoDownloadService.pendingSharedDownload.collectAsState()
+    val sessionVersion by DirectVideoExtractor.sessionStateVersion.collectAsState()
     var urlInput by rememberSaveable { mutableStateOf("") }
     var selectedPreference by remember {
         mutableStateOf(DirectVideoExtractor.getDownloadPreference(context))
@@ -178,11 +180,17 @@ fun VideoDownloaderTool(
     var pendingRetryUrlAfterLogin by remember { mutableStateOf<String?>(null) }
     var loginStatusTick by remember { mutableIntStateOf(0) }
 
-    val fbLoggedIn = remember(loginStatusTick) {
+    val fbLoggedIn = remember(loginStatusTick, sessionVersion) {
         DirectVideoExtractor.hasPlatformLogin(context, VideoPlatform.FACEBOOK)
     }
-    val igLoggedIn = remember(loginStatusTick) {
+    val igLoggedIn = remember(loginStatusTick, sessionVersion) {
         DirectVideoExtractor.hasPlatformLogin(context, VideoPlatform.INSTAGRAM)
+    }
+    val fbSessionExpired = remember(loginStatusTick, sessionVersion) {
+        DirectVideoExtractor.isPlatformSessionExpired(context, VideoPlatform.FACEBOOK)
+    }
+    val igSessionExpired = remember(loginStatusTick, sessionVersion) {
+        DirectVideoExtractor.isPlatformSessionExpired(context, VideoPlatform.INSTAGRAM)
     }
 
     val detectedPlatform = remember(urlInput) {
@@ -452,17 +460,74 @@ fun VideoDownloaderTool(
                                 )
                             }
                             StoryLoginChip(
-                                label = if (fbLoggedIn) "FB Story ✓" else "Đăng nhập FB",
+                                label = when {
+                                    fbSessionExpired -> "⚠️ FB đã đăng xuất"
+                                    fbLoggedIn -> "FB Story ✓"
+                                    else -> "Đăng nhập FB"
+                                },
                                 isLoggedIn = fbLoggedIn,
+                                isExpired = fbSessionExpired,
                                 accentColor = VideoPlatform.FACEBOOK.badgeColor,
                                 onClick = { loginDialogPlatform = VideoPlatform.FACEBOOK }
                             )
                             StoryLoginChip(
-                                label = if (igLoggedIn) "IG Story ✓" else "Đăng nhập IG",
+                                label = when {
+                                    igSessionExpired -> "⚠️ IG đã đăng xuất"
+                                    igLoggedIn -> "IG Story ✓"
+                                    else -> "Đăng nhập IG"
+                                },
                                 isLoggedIn = igLoggedIn,
+                                isExpired = igSessionExpired,
                                 accentColor = VideoPlatform.INSTAGRAM.badgeColor,
                                 onClick = { loginDialogPlatform = VideoPlatform.INSTAGRAM }
                             )
+                        }
+
+                        if (fbSessionExpired || igSessionExpired) {
+                            val expiredNames = buildList {
+                                if (fbSessionExpired) add("Facebook")
+                                if (igSessionExpired) add("Instagram")
+                            }.joinToString(" & ")
+                            val targetPlatform = if (fbSessionExpired) VideoPlatform.FACEBOOK else VideoPlatform.INSTAGRAM
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = AccentRed.copy(alpha = 0.14f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(1.dp, AccentRed.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                                    .clickable { loginDialogPlatform = targetPlatform }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ErrorOutline,
+                                        contentDescription = null,
+                                        tint = AccentRed,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Tài khoản $expiredNames đã bị đăng xuất!",
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                color = AccentRed,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        )
+                                        Text(
+                                            text = "Phiên cũ không còn hiệu lực (có thể do bạn vừa đổi mật khẩu). Chạm vào đây để đăng nhập lại!",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                color = TextPrimary.copy(alpha = 0.85f),
+                                                fontSize = 11.sp
+                                            )
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1095,15 +1160,20 @@ fun VideoDownloaderTool(
 private fun StoryLoginChip(
     label: String,
     isLoggedIn: Boolean,
+    isExpired: Boolean = false,
     accentColor: Color,
     onClick: () -> Unit
 ) {
-    val color = if (isLoggedIn) AccentGreen else accentColor
+    val color = when {
+        isExpired -> AccentRed
+        isLoggedIn -> AccentGreen
+        else -> accentColor
+    }
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(50))
             .background(color.copy(alpha = 0.16f))
-            .border(1.dp, color.copy(alpha = 0.5f), RoundedCornerShape(50))
+            .border(1.dp, color.copy(alpha = 0.55f), RoundedCornerShape(50))
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 4.dp)
     ) {

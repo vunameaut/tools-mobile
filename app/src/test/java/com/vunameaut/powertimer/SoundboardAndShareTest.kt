@@ -246,5 +246,22 @@ class SoundboardAndShareTest {
         val resolved = DirectVideoExtractor.resolveFacebookShareCanonicalUrl("https://www.facebook.com/share/1EMHh3E2EX/")
         assertTrue("Expected resolved URL to point to facebook.com/stories/..., got: $resolved", resolved.contains("/stories/"))
     }
+
+    @Test
+    fun sessionExpiryDetection_recognizesLoginRedirectAndFormatsMessage() {
+        assertTrue(DirectVideoExtractor.isLoginOrCheckpointUrl("https://www.facebook.com/login.php?next=abc"))
+        assertTrue(DirectVideoExtractor.isLoginOrCheckpointUrl("https://www.facebook.com/checkpoint/123"))
+        assertTrue(DirectVideoExtractor.isLoginOrCheckpointUrl("https://www.instagram.com/accounts/login/?next=/stories/"))
+        assertFalse(DirectVideoExtractor.isLoginOrCheckpointUrl("https://www.facebook.com/stories/12345/abc/"))
+
+        val ex = com.vunameaut.powertimer.downloader.StoryLoginRequiredException(
+            platform = VideoPlatform.FACEBOOK,
+            storyUrl = "https://www.facebook.com/stories/123/",
+            sessionExpired = true
+        )
+        assertTrue(ex.sessionExpired)
+        assertTrue(ex.message!!.contains("đã bị đăng xuất"))
+        assertTrue(ex.message!!.contains("đổi mật khẩu"))
+    }
 }
 

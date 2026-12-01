@@ -109,7 +109,12 @@ data class ExtractedMediaItem(
 class StoryLoginRequiredException(
     val platform: VideoPlatform,
     val storyUrl: String,
-    message: String = "Story ${platform.displayName} yêu cầu đăng nhập 1 lần để xem & tải. Hãy bấm nút \"Đăng nhập ${platform.displayName}\" bên dưới để tải tự động!"
+    val sessionExpired: Boolean = false,
+    message: String = if (sessionExpired) {
+        "⚠️ Tài khoản ${platform.displayName} đã bị đăng xuất (có thể do đổi mật khẩu hoặc hết phiên). Vui lòng bấm \"Đăng nhập lại ${platform.displayName}\" bên dưới!"
+    } else {
+        "Story ${platform.displayName} yêu cầu đăng nhập 1 lần để xem & tải. Hãy bấm nút \"Đăng nhập ${platform.displayName}\" bên dưới để tải tự động!"
+    }
 ) : IllegalStateException(message)
 
 data class ExtractedVideo(
