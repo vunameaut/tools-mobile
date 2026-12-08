@@ -418,6 +418,7 @@ fun VideoDownloaderTool(
                         ) {
                             listOf(
                                 VideoPlatform.TIKTOK,
+                                VideoPlatform.DOUYIN,
                                 VideoPlatform.FACEBOOK,
                                 VideoPlatform.INSTAGRAM,
                                 VideoPlatform.YOUTUBE,

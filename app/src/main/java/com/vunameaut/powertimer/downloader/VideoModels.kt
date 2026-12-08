@@ -10,7 +10,12 @@ enum class VideoPlatform(
     TIKTOK(
         displayName = "TikTok",
         badgeColor = Color(0xFFFF0050),
-        hostKeywords = listOf("tiktok.com", "douyin.com")
+        hostKeywords = listOf("tiktok.com")
+    ),
+    DOUYIN(
+        displayName = "Douyin",
+        badgeColor = Color(0xFF00F2EA),
+        hostKeywords = listOf("douyin.com", "iesdouyin.com")
     ),
     FACEBOOK(
         displayName = "Facebook",
@@ -57,7 +62,7 @@ enum class VideoPlatform(
          */
         fun extractFirstUrl(rawText: String?): String? {
             if (rawText.isNullOrBlank()) return null
-            val regex = Regex("""https?://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
+            val regex = Regex("""https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+""", RegexOption.IGNORE_CASE)
             val match = regex.find(rawText.trim()) ?: return null
             return match.value.trimEnd('.', ',', ';', ')', ']', '!', '?')
         }

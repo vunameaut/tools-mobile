@@ -6,6 +6,7 @@ import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Casino
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.CurrencyExchange
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.EventNote
 import androidx.compose.material.icons.rounded.Lightbulb
@@ -19,6 +20,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import com.vunameaut.powertimer.ui.screens.BillSplitterTool
 import com.vunameaut.powertimer.ui.screens.CountdownDaysTool
+import com.vunameaut.powertimer.ui.screens.CurrencyConverterTool
 import com.vunameaut.powertimer.ui.screens.FakeCallTool
 import com.vunameaut.powertimer.ui.screens.LedBannerTool
 import com.vunameaut.powertimer.ui.screens.LunarCalendarTool
@@ -57,10 +59,18 @@ val ToolRegistry: List<ToolEntry> = listOf(
     ToolEntry(
         id = "video_downloader",
         title = "Tải Video Đa Nền Tảng",
-        description = "Tải video không logo, chọn MP3/HD & tải trọn bộ ảnh từ TikTok, FB, IG, YouTube",
+        description = "Tải video không logo, chọn MP3/HD & tải trọn bộ ảnh từ TikTok, Douyin, FB, IG, YouTube",
         icon = Icons.Rounded.CloudDownload,
         accent = AccentPink,
         content = { onBack -> VideoDownloaderTool(onExit = onBack) }
+    ),
+    ToolEntry(
+        id = "currency_converter",
+        title = "Quy Đổi Tiền Tệ Realtime",
+        description = "Quy đổi tỷ giá trực tuyến 22+ ngoại tệ (USD, VND, CNY, JPY, KRW, EUR...) & so sánh nhanh nhiều đồng tiền",
+        icon = Icons.Rounded.CurrencyExchange,
+        accent = AccentGreen,
+        content = { onBack -> CurrencyConverterTool(onExit = onBack) }
     ),
     ToolEntry(
         id = "power_timer",

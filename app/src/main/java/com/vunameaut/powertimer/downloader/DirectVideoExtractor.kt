@@ -41,6 +41,9 @@ object DirectVideoExtractor {
     private const val DESKTOP_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
+    private const val MOBILE_SAFARI_UA =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+
     const val DEFAULT_SERVER_URL = "https://video-downloader-api-backend.vercel.app"
     private const val PREFS_NAME = "video_downloader_prefs"
     private const val KEY_SERVER_URL = "server_url"
@@ -104,6 +107,7 @@ object DirectVideoExtractor {
                 VideoPlatform.FACEBOOK -> cm.getCookie("https://www.facebook.com").orEmpty()
                 VideoPlatform.INSTAGRAM -> cm.getCookie("https://www.instagram.com").orEmpty()
                 VideoPlatform.TIKTOK -> cm.getCookie("https://www.tiktok.com").orEmpty()
+                VideoPlatform.DOUYIN -> cm.getCookie("https://www.douyin.com").orEmpty()
                 VideoPlatform.TWITTER -> cm.getCookie("https://x.com").orEmpty()
                 else -> ""
             }
@@ -303,6 +307,7 @@ object DirectVideoExtractor {
             return try {
                 val direct = when (platform) {
                     VideoPlatform.TIKTOK -> extractTikTokDirect(effectiveUrl, cookie, context)
+                    VideoPlatform.DOUYIN -> extractDouyinDirect(effectiveUrl, cookie, context)
                     VideoPlatform.FACEBOOK -> extractFacebookDirect(effectiveUrl, cookie, context)
                     VideoPlatform.INSTAGRAM -> extractInstagramDirect(effectiveUrl, cookie, context)
                     VideoPlatform.TWITTER -> extractTwitterDirect(effectiveUrl)
@@ -934,7 +939,366 @@ object DirectVideoExtractor {
     }
 
     // ========================================================================
-    // TIER 1B: FACEBOOK (Video HD/SD + Story + Multi-Photo Album + Single Photo)
+    // TIER 1B: DOUYIN (Video Không Logo + Photo Slideshow / Note + MP3 Audio)
+    // ========================================================================
+    internal fun extractDouyinItemId(url: String): String? {
+        val patterns = listOf(
+            Regex("""/(?:video|note|slides)/(\d{15,22})""", RegexOption.IGNORE_CASE),
+            Regex("""[?&](?:modal_id|aweme_id|item_ids)=(\d{15,22})""", RegexOption.IGNORE_CASE)
+        )
+        for (p in patterns) {
+            val match = p.find(url)
+            if (match != null) return match.groupValues[1]
+        }
+        return null
+    }
+
+    internal suspend fun extractDouyinDirect(
+        url: String,
+        cookie: String = "",
+        context: Context? = null
+    ): ExtractedVideo? {
+        val navHeaders = mutableMapOf(
+            "User-Agent" to MOBILE_SAFARI_UA,
+            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language" to "zh-CN,zh;q=0.9,en;q=0.8"
+        )
+        if (cookie.isNotBlank()) {
+            navHeaders["Cookie"] = cookie
+        }
+
+        val initialPage = runCatching { fetchUrlFollowingRedirects(url, navHeaders) }.getOrNull()
+        val resolvedUrl = initialPage?.finalUrl?.takeIf { it.startsWith("http") } ?: url
+        val awemeId = extractDouyinItemId(resolvedUrl) ?: extractDouyinItemId(url)
+
+        val dlHeaders = mutableMapOf(
+            "User-Agent" to MOBILE_SAFARI_UA,
+            "Referer" to "https://www.iesdouyin.com/"
+        )
+        val mergedCookie = initialPage?.cookies?.ifBlank { cookie }.orEmpty().ifBlank { cookie }
+        if (mergedCookie.isNotBlank()) {
+            dlHeaders["Cookie"] = mergedCookie
+        }
+
+        if (initialPage != null && initialPage.body.isNotBlank()) {
+            parseDouyinRouterData(url, initialPage.body, awemeId.orEmpty(), dlHeaders)?.let { return it }
+        }
+
+        if (!awemeId.isNullOrBlank()) {
+            val shareTargets = LinkedHashSet<String>()
+            if (resolvedUrl.contains("/note/", ignoreCase = true) ||
+                resolvedUrl.contains("/slides/", ignoreCase = true) ||
+                url.contains("/note/", ignoreCase = true)
+            ) {
+                shareTargets.add("https://www.iesdouyin.com/share/slides/$awemeId/")
+            }
+            shareTargets.add("https://www.iesdouyin.com/share/video/$awemeId/")
+
+            for (shareTarget in shareTargets) {
+                val sharePage = runCatching { fetchUrlFollowingRedirects(shareTarget, navHeaders) }.getOrNull()
+                if (sharePage != null && sharePage.body.isNotBlank()) {
+                    val shareDlHeaders = dlHeaders.toMutableMap()
+                    val shareCookie = sharePage.cookies.ifBlank { mergedCookie }
+                    if (shareCookie.isNotBlank()) shareDlHeaders["Cookie"] = shareCookie
+                    parseDouyinRouterData(url, sharePage.body, awemeId, shareDlHeaders)?.let { return it }
+                }
+            }
+
+            // Fallback 1: iesdouyin legacy iteminfo JSON endpoint
+            try {
+                val apiUrl = "https://www.iesdouyin.com/web/api/v2/aweme/iteminfo/?item_ids=$awemeId"
+                val apiConn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 10000
+                    readTimeout = 10000
+                    setRequestProperty("User-Agent", MOBILE_SAFARI_UA)
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("Referer", "https://www.iesdouyin.com/share/video/$awemeId/")
+                    if (mergedCookie.isNotBlank()) setRequestProperty("Cookie", mergedCookie)
+                }
+                if (apiConn.responseCode in 200..299) {
+                    val jsonText = readStream(apiConn)
+                    val itemObj = JSONObject(jsonText).optJSONArray("item_list")?.optJSONObject(0)
+                    if (itemObj != null) {
+                        parseDouyinItemObject(url, itemObj, awemeId, dlHeaders)?.let { return it }
+                    }
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "Douyin iteminfo fallback failed for $awemeId: ${e.message}")
+            }
+
+            // Fallback 2: WebView sniffer trên iesdouyin share page
+            if (context != null) {
+                val wvTarget = "https://www.iesdouyin.com/share/video/$awemeId/"
+                extractStoryViaWebView(context, wvTarget, VideoPlatform.DOUYIN, dlHeaders)?.let { return it }
+            }
+        } else if (context != null) {
+            extractStoryViaWebView(context, resolvedUrl, VideoPlatform.DOUYIN, dlHeaders)?.let { return it }
+        }
+
+        return null
+    }
+
+    internal fun parseDouyinRouterData(
+        sourceUrl: String,
+        html: String,
+        awemeId: String,
+        headers: Map<String, String>
+    ): ExtractedVideo? {
+        val markerIdx = html.indexOf("window._ROUTER_DATA")
+        if (markerIdx < 0) return null
+        val jsonStart = html.indexOf('{', markerIdx)
+        if (jsonStart < 0) return null
+
+        var depth = 0
+        var inString = false
+        var escape = false
+        var jsonEnd = -1
+        for (i in jsonStart until html.length) {
+            val ch = html[i]
+            if (escape) {
+                escape = false
+                continue
+            }
+            if (ch == '\\' && inString) {
+                escape = true
+                continue
+            }
+            if (ch == '"') {
+                inString = !inString
+                continue
+            }
+            if (!inString) {
+                if (ch == '{') {
+                    depth++
+                } else if (ch == '}') {
+                    depth--
+                    if (depth == 0) {
+                        jsonEnd = i
+                        break
+                    }
+                }
+            }
+        }
+        if (jsonEnd <= jsonStart) return null
+
+        return try {
+            val routerJson = JSONObject(html.substring(jsonStart, jsonEnd + 1))
+            val loaderData = routerJson.optJSONObject("loaderData") ?: return null
+            val keys = loaderData.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val pageObj = loaderData.optJSONObject(key) ?: continue
+                val videoInfoRes = pageObj.optJSONObject("videoInfoRes")
+                val itemObj = videoInfoRes?.optJSONArray("item_list")?.optJSONObject(0)
+                    ?: pageObj.optJSONArray("item_list")?.optJSONObject(0)
+                if (itemObj != null) {
+                    val resolvedId = awemeId.ifBlank { itemObj.optString("aweme_id", "") }
+                    parseDouyinItemObject(sourceUrl, itemObj, resolvedId, headers)?.let { return it }
+                }
+            }
+            null
+        } catch (e: Throwable) {
+            Log.w(TAG, "parseDouyinRouterData failed: ${e.message}")
+            null
+        }
+    }
+
+    internal fun parseDouyinItemObject(
+        sourceUrl: String,
+        item: JSONObject,
+        awemeId: String,
+        headers: Map<String, String>
+    ): ExtractedVideo? {
+        fun stripWatermark(rawUrl: String): String {
+            return if (rawUrl.contains("playwm", ignoreCase = true)) {
+                rawUrl.replace("playwm", "play", ignoreCase = true)
+            } else {
+                rawUrl
+            }
+        }
+
+        val resolvedId = awemeId.ifBlank { item.optString("aweme_id", "media") }
+        val rawDesc = item.optString("desc", "").trim()
+        val cleanTitle = sanitizeTitle(rawDesc.ifBlank { "Douyin_$resolvedId" })
+        val authorName = item.optJSONObject("author")?.optString("nickname").orEmpty().trim()
+
+        val videoObj = item.optJSONObject("video")
+        val rawDuration = item.optLong("duration", 0L).takeIf { it > 0L }
+            ?: videoObj?.optLong("duration", 0L)
+            ?: 0L
+        val durationSec = if (rawDuration > 1000L) rawDuration / 1000L else rawDuration
+
+        val coverUrl = videoObj?.optJSONObject("cover")?.optJSONArray("url_list")?.optString(0).orEmpty()
+        val musicUrl = item.optJSONObject("music")?.optJSONObject("play_url")?.optJSONArray("url_list")?.optString(0).orEmpty()
+
+        // 1. Photo slideshow / Douyin Note (images array)
+        val imagesArr = item.optJSONArray("images")
+        if (imagesArr != null && imagesArr.length() > 0) {
+            val photoItems = mutableListOf<ExtractedMediaItem>()
+            for (i in 0 until imagesArr.length()) {
+                val elem = imagesArr.opt(i)
+                val imgUrl = when (elem) {
+                    is String -> elem
+                    is JSONObject -> {
+                        val urlList = elem.optJSONArray("url_list")
+                        val dlList = elem.optJSONArray("download_url_list")
+                        (0 until (urlList?.length() ?: 0))
+                            .mapNotNull { idx -> urlList?.optString(idx)?.takeIf { it.startsWith("http") } }
+                            .firstOrNull()
+                            ?: (0 until (dlList?.length() ?: 0))
+                                .mapNotNull { idx -> dlList?.optString(idx)?.takeIf { it.startsWith("http") } }
+                                .firstOrNull()
+                            ?: ""
+                    }
+                    else -> ""
+                }
+                if (imgUrl.startsWith("http")) {
+                    photoItems.add(
+                        ExtractedMediaItem(
+                            url = imgUrl,
+                            mediaType = MediaType.IMAGE,
+                            ext = "jpg",
+                            titleSuffix = "Anh_${i + 1}",
+                            headers = headers
+                        )
+                    )
+                }
+            }
+            if (photoItems.isNotEmpty()) {
+                val formats = mutableListOf<VideoFormatOption>()
+                if (musicUrl.startsWith("http")) {
+                    formats.add(
+                        VideoFormatOption(
+                            id = "audio_mp3",
+                            label = "🎵 Nhạc nền bài ảnh (MP3)",
+                            qualityBadge = "MP3",
+                            downloadUrl = musicUrl,
+                            mediaType = MediaType.AUDIO,
+                            ext = "mp3",
+                            extractAudioFromVideo = false,
+                            headers = headers
+                        )
+                    )
+                }
+                return ExtractedVideo(
+                    sourceUrl = sourceUrl,
+                    downloadUrl = photoItems.first().url,
+                    title = cleanTitle,
+                    author = authorName,
+                    durationSec = durationSec,
+                    thumbnailUrl = coverUrl.ifBlank { photoItems.first().url },
+                    headers = headers,
+                    platform = VideoPlatform.DOUYIN,
+                    engineUsed = "Douyin Photo Slideshow (${photoItems.size} ảnh)",
+                    mediaType = MediaType.IMAGE,
+                    formats = formats,
+                    mediaItems = photoItems
+                )
+            }
+        }
+
+        // 2. Video (no watermark via playwm -> play)
+        val playAddrRaw = videoObj?.optJSONObject("play_addr")?.optJSONArray("url_list")?.optString(0).orEmpty()
+        var primaryVideoUrl = stripWatermark(playAddrRaw).takeIf { it.startsWith("http") }
+
+        val bitRatesArr = videoObj?.optJSONArray("bit_rate")
+        val videoFormats = mutableListOf<VideoFormatOption>()
+        val seenUrls = HashSet<String>()
+
+        if (bitRatesArr != null && bitRatesArr.length() > 0) {
+            data class BitRateCandidate(
+                val bitrate: Long,
+                val gear: String,
+                val url: String,
+                val dataSize: Long
+            )
+            val candidates = mutableListOf<BitRateCandidate>()
+            for (i in 0 until bitRatesArr.length()) {
+                val brObj = bitRatesArr.optJSONObject(i) ?: continue
+                val playAddr = brObj.optJSONObject("play_addr") ?: continue
+                val rawUrl = playAddr.optJSONArray("url_list")?.optString(0).orEmpty()
+                val cleanUrl = stripWatermark(rawUrl)
+                if (!cleanUrl.startsWith("http")) continue
+                candidates.add(
+                    BitRateCandidate(
+                        bitrate = brObj.optLong("bit_rate", 0L),
+                        gear = brObj.optString("gear_name", ""),
+                        url = cleanUrl,
+                        dataSize = playAddr.optLong("data_size", 0L)
+                    )
+                )
+            }
+            val sorted = candidates.sortedByDescending { it.bitrate }
+            if (primaryVideoUrl.isNullOrBlank() && sorted.isNotEmpty()) {
+                primaryVideoUrl = sorted.first().url
+            }
+            sorted.forEachIndexed { idx, c ->
+                if (seenUrls.add(c.url)) {
+                    val isHd = idx == 0 || c.gear.contains("1080") || c.gear.contains("720") || c.bitrate >= 1_000_000L
+                    videoFormats.add(
+                        VideoFormatOption(
+                            id = if (idx == 0) "video_hd" else "video_sd_$idx",
+                            label = if (idx == 0) "Video HD Không logo (${c.gear.ifBlank { "Gốc" }})" else "Video SD (${c.gear.ifBlank { "Nhẹ" }})",
+                            qualityBadge = if (isHd) "HD" else "SD",
+                            downloadUrl = c.url,
+                            mediaType = MediaType.VIDEO,
+                            ext = "mp4",
+                            headers = headers,
+                            sizeBytes = c.dataSize
+                        )
+                    )
+                }
+            }
+        }
+
+        val finalPrimaryUrl = primaryVideoUrl ?: return null
+        if (videoFormats.none { it.downloadUrl == finalPrimaryUrl }) {
+            videoFormats.add(
+                0,
+                VideoFormatOption(
+                    id = "video_hd",
+                    label = "Video HD Không logo (Douyin)",
+                    qualityBadge = "HD",
+                    downloadUrl = finalPrimaryUrl,
+                    mediaType = MediaType.VIDEO,
+                    ext = "mp4",
+                    headers = headers
+                )
+            )
+        }
+
+        val hasDirectMusic = musicUrl.startsWith("http")
+        videoFormats.add(
+            VideoFormatOption(
+                id = "audio_mp3",
+                label = "🎵 Tải nhạc MP3 / Audio (Chỉ âm thanh)",
+                qualityBadge = "MP3",
+                downloadUrl = if (hasDirectMusic) musicUrl else finalPrimaryUrl,
+                mediaType = MediaType.AUDIO,
+                ext = if (hasDirectMusic) "mp3" else "m4a",
+                extractAudioFromVideo = !hasDirectMusic,
+                headers = headers
+            )
+        )
+
+        return ExtractedVideo(
+            sourceUrl = sourceUrl,
+            downloadUrl = finalPrimaryUrl,
+            title = cleanTitle,
+            author = authorName,
+            durationSec = durationSec,
+            thumbnailUrl = coverUrl,
+            headers = headers,
+            platform = VideoPlatform.DOUYIN,
+            engineUsed = "On-Device Douyin Direct",
+            mediaType = MediaType.VIDEO,
+            formats = videoFormats
+        )
+    }
+
+    // ========================================================================
+    // TIER 1C: FACEBOOK (Video HD/SD + Story + Multi-Photo Album + Single Photo)
     // ========================================================================
     /**
      * Giải mã link chia sẻ Facebook `/share/...` (ví dụ `https://www.facebook.com/share/1EMHh3E2EX/`)
@@ -1908,6 +2272,7 @@ object DirectVideoExtractor {
             VideoPlatform.FACEBOOK -> ".facebook.com"
             VideoPlatform.INSTAGRAM -> ".instagram.com"
             VideoPlatform.TIKTOK -> ".tiktok.com"
+            VideoPlatform.DOUYIN -> ".douyin.com"
             VideoPlatform.TWITTER -> ".x.com"
             VideoPlatform.YOUTUBE -> ".youtube.com"
             VideoPlatform.THREADS -> ".threads.net"
@@ -2165,6 +2530,7 @@ object DirectVideoExtractor {
                         VideoPlatform.FACEBOOK -> listOf("https://www.facebook.com", "https://m.facebook.com", "https://mbasic.facebook.com")
                         VideoPlatform.INSTAGRAM -> listOf("https://www.instagram.com")
                         VideoPlatform.TIKTOK -> listOf("https://www.tiktok.com")
+                        VideoPlatform.DOUYIN -> listOf("https://www.douyin.com", "https://www.iesdouyin.com")
                         else -> emptyList()
                     }
                     for (domainUrl in cookieDomains) {
@@ -2187,6 +2553,8 @@ object DirectVideoExtractor {
                         android.webkit.WebSettings.getDefaultUserAgent(context.applicationContext)
                             .replace("; wv", "")
                             .replace("Version/4.0 ", "")
+                    } else if (platform == VideoPlatform.DOUYIN) {
+                        MOBILE_SAFARI_UA
                     } else {
                         DESKTOP_UA
                     }
@@ -2377,13 +2745,19 @@ object DirectVideoExtractor {
                             !storyUrl.contains("/photo/", ignoreCase = true) &&
                             (u.contains("tiktokcdn.com") || u.contains("tiktokv.com") || u.contains("byteoversea.com") || u.contains("ibytedtos.com") || u.contains("muscdn.com")) &&
                             (u.contains("/video/tos/") || u.contains("mime_type=video_mp4") || u.contains(".mp4"))
-                        if (!completed && (isFbIgMp4 || isTikTokVideo)) {
+                        val isDouyinVideo = platform == VideoPlatform.DOUYIN &&
+                            (u.contains("douyinvod.com") || u.contains("aweme.snssdk.com/aweme/v1/play") || u.contains("bytecdntp.com") || u.contains("zjcdn.com")) &&
+                            (u.contains("video_mp4") || u.contains(".mp4") || u.contains("/aweme/v1/play"))
+                        if (!completed && (isFbIgMp4 || isTikTokVideo || isDouyinVideo)) {
                             val cleanMp4 = u.replace(Regex("""&bytestart=\d+"""), "")
                                 .replace(Regex("""&byteend=\d+"""), "")
                                 .replace(Regex("""\?bytestart=\d+&"""), "?")
                             val mergedHeaders = dlHeaders.toMutableMap()
                             if (platform == VideoPlatform.TIKTOK) {
                                 val wvCookie = runCatching { CookieManager.getInstance().getCookie("https://www.tiktok.com") }.getOrNull()
+                                if (!wvCookie.isNullOrBlank()) mergedHeaders["Cookie"] = wvCookie
+                            } else if (platform == VideoPlatform.DOUYIN) {
+                                val wvCookie = runCatching { CookieManager.getInstance().getCookie("https://www.douyin.com") }.getOrNull()
                                 if (!wvCookie.isNullOrBlank()) mergedHeaders["Cookie"] = wvCookie
                             }
                             finish(
