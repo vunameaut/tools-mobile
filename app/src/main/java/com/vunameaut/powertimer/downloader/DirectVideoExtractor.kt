@@ -543,9 +543,11 @@ object DirectVideoExtractor {
                         val imagesArr = data.optJSONArray("images")
                         if (imagesArr != null && imagesArr.length() > 0) {
                             val imageHeaders = mapOf("User-Agent" to DESKTOP_UA)
-                            val livePhotosArr = data.optJSONArray("live_photos") ?: data.optJSONArray("videos")
+                            val livePhotosArr = data.optJSONArray("live_images")
+                                ?: data.optJSONArray("live_photos")
+                                ?: data.optJSONArray("videos")
                             val fallbackTopLiveVideo = playUrl.takeIf {
-                                it.startsWith("http") && !it.endsWith(".mp3") && it != musicUrl
+                                it.startsWith("http") && !isAudioOnlyStreamUrl(it) && it != musicUrl
                             }
                             val photoItems = mutableListOf<ExtractedMediaItem>()
                             for (i in 0 until imagesArr.length()) {
@@ -555,12 +557,14 @@ object DirectVideoExtractor {
                                     is String -> rawElem
                                     is JSONObject -> {
                                         liveVidUrl = resolveTikwmUrl(
-                                            rawElem.optString("live_photo").ifBlank {
-                                                rawElem.optString("video").ifBlank {
-                                                    rawElem.optJSONObject("play_addr")?.optJSONArray("url_list")?.optString(0).orEmpty()
+                                            rawElem.optString("live_image").ifBlank {
+                                                rawElem.optString("live_photo").ifBlank {
+                                                    rawElem.optString("video").ifBlank {
+                                                        rawElem.optJSONObject("play_addr")?.optJSONArray("url_list")?.optString(0).orEmpty()
+                                                    }
                                                 }
                                             }
-                                        ).takeIf { it.startsWith("http") && !it.endsWith(".mp3") }
+                                        ).takeIf { it.startsWith("http") && !isAudioOnlyStreamUrl(it) }
                                         rawElem.optString("url").ifBlank { rawElem.optString("src") }
                                     }
                                     else -> ""
@@ -578,7 +582,7 @@ object DirectVideoExtractor {
                                         )
                                         else -> ""
                                     }
-                                    if (lpRaw.startsWith("http") && !lpRaw.endsWith(".mp3")) {
+                                    if (lpRaw.startsWith("http") && !isAudioOnlyStreamUrl(lpRaw)) {
                                         liveVidUrl = lpRaw
                                     }
                                 }
@@ -763,7 +767,7 @@ object DirectVideoExtractor {
                         ?.optJSONArray("url_list")
                     val topFallbackLiveUrl = (0 until (topFallbackVideoUrls?.length() ?: 0))
                         .mapNotNull { topFallbackVideoUrls?.optString(it) }
-                        .firstOrNull { it.startsWith("http") && !it.endsWith(".mp3") }
+                        .firstOrNull { it.startsWith("http") && !isAudioOnlyStreamUrl(it) }
 
                     for (i in 0 until imgPostArr.length()) {
                         val imgObj = imgPostArr.optJSONObject(i) ?: continue
@@ -782,7 +786,7 @@ object DirectVideoExtractor {
                             ?: imgObj.optJSONObject("dynamic_image")?.optJSONArray("url_list")
                         var liveVideoUrl = (0 until (liveUrlList?.length() ?: 0))
                             .mapNotNull { liveUrlList?.optString(it) }
-                            .firstOrNull { it.startsWith("http") && !it.endsWith(".mp3") }
+                            .firstOrNull { it.startsWith("http") && !isAudioOnlyStreamUrl(it) }
                         if (liveVideoUrl.isNullOrBlank() && imgPostArr.length() == 1 && !topFallbackLiveUrl.isNullOrBlank()) {
                             liveVideoUrl = topFallbackLiveUrl
                         }
@@ -2840,6 +2844,11 @@ object DirectVideoExtractor {
     // ========================================================================
     // FORMAT & PARSING HELPERS
     // ========================================================================
+    private fun isAudioOnlyStreamUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.endsWith(".mp3") || lower.endsWith(".m4a") || lower.contains("mime_type=audio_")
+    }
+
     internal fun extractLiveVideoFromWebJsonObject(vidObj: JSONObject?): String? {
         if (vidObj == null) return null
         val directStr = vidObj.optString("playAddr").ifBlank {
@@ -2847,7 +2856,7 @@ object DirectVideoExtractor {
                 vidObj.optString("url").ifBlank { vidObj.optString("src") }
             }
         }
-        if (directStr.startsWith("http") && !directStr.endsWith(".mp3")) return directStr
+        if (directStr.startsWith("http") && !isAudioOnlyStreamUrl(directStr)) return directStr
 
         val listCandidates = listOfNotNull(
             vidObj.optJSONObject("playAddr")?.optJSONArray("urlList"),
@@ -2860,7 +2869,7 @@ object DirectVideoExtractor {
         for (arr in listCandidates) {
             for (i in 0 until arr.length()) {
                 val candidate = arr.optString(i)
-                if (candidate.startsWith("http") && !candidate.endsWith(".mp3")) {
+                if (candidate.startsWith("http") && !isAudioOnlyStreamUrl(candidate)) {
                     return candidate
                 }
             }

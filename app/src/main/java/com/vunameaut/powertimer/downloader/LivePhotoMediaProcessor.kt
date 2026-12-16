@@ -54,9 +54,19 @@ object LivePhotoMediaProcessor {
             if (app1Length > 0xFFFF) return false
 
             outputJpg.parentFile?.mkdirs()
+            // Nếu ngay sau SOI (0xFF 0xD8) là APP0 JFIF (0xFF 0xE0), chèn XMP APP1 sau APP0 để tương thích JFIF tuyệt đối
+            var insertOffset = 2
+            if (jpegBytes.size > 6 && jpegBytes[2] == 0xFF.toByte() && jpegBytes[3] == 0xE0.toByte()) {
+                val app0Len = ((jpegBytes[4].toInt() and 0xFF) shl 8) or (jpegBytes[5].toInt() and 0xFF)
+                val afterApp0 = 4 + app0Len
+                if (app0Len >= 2 && afterApp0 <= jpegBytes.size) {
+                    insertOffset = afterApp0
+                }
+            }
+
             FileOutputStream(outputJpg).use { out ->
-                // 1. JPEG SOI
-                out.write(jpegBytes, 0, 2)
+                // 1. JPEG SOI (+ APP0 nếu có)
+                out.write(jpegBytes, 0, insertOffset)
                 // 2. APP1 XMP marker (0xFF 0xE1 + 2-byte big-endian length + payload)
                 out.write(0xFF)
                 out.write(0xE1)
@@ -64,7 +74,7 @@ object LivePhotoMediaProcessor {
                 out.write(app1Length and 0xFF)
                 out.write(xmpPayload)
                 // 3. Phần còn lại của ảnh JPEG gốc
-                out.write(jpegBytes, 2, jpegBytes.size - 2)
+                out.write(jpegBytes, insertOffset, jpegBytes.size - insertOffset)
                 // 4. Dữ liệu video MP4 nối ở cuối
                 out.write(mp4Bytes)
             }
@@ -203,11 +213,16 @@ object LivePhotoMediaProcessor {
             val defaultChannelCount = runCatching { inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }
                 .getOrDefault(2).coerceIn(1, 2)
 
+            var activeSampleRate = defaultSampleRate
+            var activeChannelCount = defaultChannelCount
+
             fun startEncoder(sampleRate: Int, channelCount: Int): MediaCodec {
+                activeSampleRate = sampleRate.coerceIn(8000, 48000)
+                activeChannelCount = channelCount.coerceIn(1, 2)
                 val encFmt = MediaFormat.createAudioFormat(
                     MediaFormat.MIMETYPE_AUDIO_AAC,
-                    sampleRate.coerceIn(8000, 48000),
-                    channelCount.coerceIn(1, 2)
+                    activeSampleRate,
+                    activeChannelCount
                 ).apply {
                     setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
                     setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
@@ -228,7 +243,7 @@ object LivePhotoMediaProcessor {
             var encoderDone = false
             var encoderSentEos = false
             var pendingPcmBytes: ByteArray? = null
-            var pendingPcmPtsUs = 0L
+            var totalPcmBytesFed = 0L
 
             fun drainEncoder(enc: MediaCodec) {
                 while (true) {
@@ -261,8 +276,9 @@ object LivePhotoMediaProcessor {
                 }
             }
 
-            fun feedEncoder(enc: MediaCodec, pcm: ByteArray, ptsUs: Long): Boolean {
+            fun feedEncoder(enc: MediaCodec, pcm: ByteArray): Boolean {
                 var offset = 0
+                val bytesPerSec = activeSampleRate.toLong() * activeChannelCount.toLong() * 2L
                 while (offset < pcm.size) {
                     val inIdx = enc.dequeueInputBuffer(5_000)
                     if (inIdx < 0) {
@@ -272,8 +288,10 @@ object LivePhotoMediaProcessor {
                     val inBuf = enc.getInputBuffer(inIdx) ?: return false
                     inBuf.clear()
                     val chunk = min(inBuf.remaining(), pcm.size - offset)
+                    val chunkPtsUs = totalPcmBytesFed * 1_000_000L / bytesPerSec.coerceAtLeast(1L)
                     inBuf.put(pcm, offset, chunk)
-                    enc.queueInputBuffer(inIdx, 0, chunk, ptsUs, 0)
+                    enc.queueInputBuffer(inIdx, 0, chunk, chunkPtsUs, 0)
+                    totalPcmBytesFed += chunk.toLong()
                     offset += chunk
                     drainEncoder(enc)
                 }
@@ -324,11 +342,10 @@ object LivePhotoMediaProcessor {
                                 val copy = ByteArray(decInfo.size)
                                 outBuf.get(copy)
                                 pendingPcmBytes = copy
-                                pendingPcmPtsUs = decInfo.presentationTimeUs
                             }
                             decoder.releaseOutputBuffer(outIdx, false)
                             if (pendingPcmBytes != null && encoder != null) {
-                                feedEncoder(encoder!!, pendingPcmBytes!!, pendingPcmPtsUs)
+                                feedEncoder(encoder!!, pendingPcmBytes!!)
                                 pendingPcmBytes = null
                             }
                             if ((decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -436,11 +453,11 @@ object LivePhotoMediaProcessor {
             val info = MediaCodec.BufferInfo()
 
             // Ghi video track (lặp lại nếu clip Live Photo ngắn hơn thời lượng mục tiêu)
+            vidExtractor.selectTrack(vTrack)
             var loopOffsetUs = 0L
             var loopPass = 0
             while (loopOffsetUs < targetDurationUs && loopPass < 15) {
                 loopPass++
-                vidExtractor.selectTrack(vTrack)
                 vidExtractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                 var maxSamplePtsInPass = 0L
                 while (true) {

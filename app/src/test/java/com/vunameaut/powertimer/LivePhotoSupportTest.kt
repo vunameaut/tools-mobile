@@ -5,11 +5,15 @@ import com.vunameaut.powertimer.downloader.LivePhotoMediaProcessor
 import com.vunameaut.powertimer.downloader.MediaActionType
 import com.vunameaut.powertimer.downloader.MediaType
 import com.vunameaut.powertimer.downloader.VideoPlatform
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 
 class LivePhotoSupportTest {
 
@@ -38,11 +42,13 @@ class LivePhotoSupportTest {
             assertTrue("Output file must exist", outMotionFile.exists())
 
             val outBytes = outMotionFile.readBytes()
-            // Verify SOI + APP1 XMP marker
+            // Verify SOI + APP0 preserved + APP1 XMP marker inserted after APP0
             assertEquals(0xFF.toByte(), outBytes[0])
             assertEquals(0xD8.toByte(), outBytes[1])
             assertEquals(0xFF.toByte(), outBytes[2])
-            assertEquals(0xE1.toByte(), outBytes[3])
+            assertEquals(0xE0.toByte(), outBytes[3])
+            assertEquals(0xFF.toByte(), outBytes[8])
+            assertEquals(0xE1.toByte(), outBytes[9])
 
             val asciiText = String(outBytes, Charsets.ISO_8859_1)
             assertTrue("XMP must contain GCamera:MotionPhoto=\"1\"", asciiText.contains("GCamera:MotionPhoto=\"1\""))
@@ -186,5 +192,72 @@ class LivePhotoSupportTest {
             slideshowOpt!!.secondaryUrl
         )
         assertTrue(extracted.formats.any { it.mediaType == MediaType.AUDIO })
+    }
+
+    @Test
+    fun testRealTikTokLivePhotoStoryLink() = runBlocking {
+        val url = "https://vt.tiktok.com/ZS9ah1dKEFkd1-qb9nO/"
+        val extracted = DirectVideoExtractor.extractTikTokDirect(url)
+        assertNotNull("extractTikTokDirect must succeed for $url", extracted)
+        assertTrue("Expected mediaItems to be non-empty", extracted!!.mediaItems.isNotEmpty())
+
+        val item = extracted.mediaItems[0]
+        assertTrue("Cover image URL must start with http", item.url.startsWith("http"))
+        assertNotNull("Real Live Photo link must have non-null liveVideoUrl", item.liveVideoUrl)
+        assertFalse(
+            "liveVideoUrl must NOT be an audio-only mime_type stream: ${item.liveVideoUrl}",
+            item.liveVideoUrl!!.contains("mime_type=audio_", ignoreCase = true)
+        )
+
+        val motionOpt = extracted.formats.firstOrNull { it.actionType == MediaActionType.LIVE_PHOTO_MOTION_JPG }
+        assertNotNull("Must expose LIVE_PHOTO_MOTION_JPG option", motionOpt)
+        val liveMusicOpt = extracted.formats.firstOrNull { it.actionType == MediaActionType.LIVE_VIDEO_WITH_MUSIC }
+        assertNotNull("Must expose LIVE_VIDEO_WITH_MUSIC option", liveMusicOpt)
+        assertEquals(item.liveVideoUrl, liveMusicOpt!!.downloadUrl)
+        assertTrue(
+            "LIVE_VIDEO_WITH_MUSIC must include background music secondaryUrl",
+            liveMusicOpt.secondaryUrl?.startsWith("http") == true
+        )
+        assertTrue(extracted.formats.any { it.mediaType == MediaType.VIDEO && it.actionType == MediaActionType.DIRECT_STREAM })
+        assertTrue(extracted.formats.any { it.mediaType == MediaType.AUDIO })
+
+        // Download real cover JPEG + real Live Photo MP4 and pack Android Motion Photo (.MP.jpg)
+        val tempDir = createTempDir("real_live_photo_test")
+        try {
+            val imgFile = File(tempDir, "cover.jpg")
+            val mp4File = File(tempDir, "live.mp4")
+            val outMotion = File(tempDir, "MVIMG_live.MP.jpg")
+
+            fun downloadFile(targetUrl: String, hdrs: Map<String, String>, dest: File) {
+                val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    connectTimeout = 15000
+                    readTimeout = 20000
+                    hdrs.forEach { (k, v) -> setRequestProperty(k, v) }
+                }
+                assertTrue("Expected HTTP 2xx for $targetUrl, got ${conn.responseCode}", conn.responseCode in 200..299)
+                conn.inputStream.use { inp -> dest.outputStream().use { out -> inp.copyTo(out) } }
+            }
+
+            downloadFile(item.url, extracted.headers, imgFile)
+            downloadFile(item.liveVideoUrl!!, liveMusicOpt.headers, mp4File)
+
+            val mp4Head = mp4File.inputStream().use { it.readNBytes(32) }
+            val mp4HeadAscii = String(mp4Head, Charsets.ISO_8859_1)
+            assertTrue("Downloaded live stream must be MP4 (ftyp), got: $mp4HeadAscii", mp4HeadAscii.contains("ftyp"))
+
+            val packed = LivePhotoMediaProcessor.createAndroidMotionPhoto(imgFile, mp4File, outMotion)
+            assertTrue("Must pack real Live Photo into Android Motion Photo", packed)
+
+            val outBytes = outMotion.readBytes()
+            val outAscii = String(outBytes, Charsets.ISO_8859_1)
+            assertTrue("Output Motion Photo must declare GCamera:MotionPhoto=\"1\"", outAscii.contains("GCamera:MotionPhoto=\"1\""))
+            assertTrue("Output Motion Photo must declare Item:Length=\"${mp4File.length()}\"", outAscii.contains("Item:Length=\"${mp4File.length()}\""))
+            val tail = outBytes.copyOfRange(outBytes.size - mp4File.length().toInt(), outBytes.size)
+            assertTrue("Trailing MP4 payload must match live.mp4 byte-for-byte", tail.contentEquals(mp4File.readBytes()))
+            println("Verified real TikTok Live Photo: img=${imgFile.length()}B, liveMp4=${mp4File.length()}B -> motionJpg=${outMotion.length()}B")
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }
