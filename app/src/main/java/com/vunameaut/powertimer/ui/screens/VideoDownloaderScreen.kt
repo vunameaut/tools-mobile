@@ -116,6 +116,7 @@ import com.vunameaut.powertimer.downloader.DownloadStatus
 import com.vunameaut.powertimer.downloader.DownloadTaskState
 import com.vunameaut.powertimer.downloader.ExtractedMediaItem
 import com.vunameaut.powertimer.downloader.ExtractedVideo
+import com.vunameaut.powertimer.downloader.MediaActionType
 import com.vunameaut.powertimer.downloader.MediaType
 import com.vunameaut.powertimer.downloader.StoryLoginRequiredException
 import com.vunameaut.powertimer.downloader.VideoFormatOption
@@ -1369,8 +1370,21 @@ private fun FormatSelectionDialog(
     onDownloadSingleMediaItem: (Int, ExtractedMediaItem) -> Unit
 ) {
     val scrollState = rememberScrollState()
+    val hasLivePhoto = remember(extracted) {
+        extracted.mediaItems.any { !it.liveVideoUrl.isNullOrBlank() }
+    }
+    val livePhotoFormats = remember(extracted) {
+        extracted.formats.filter {
+            it.actionType == MediaActionType.LIVE_PHOTO_MOTION_JPG ||
+                it.actionType == MediaActionType.LIVE_VIDEO_WITH_MUSIC ||
+                it.actionType == MediaActionType.PHOTO_SLIDESHOW_WITH_MUSIC
+        }
+    }
     val videoFormats = remember(extracted) {
-        extracted.formats.filter { it.mediaType == MediaType.VIDEO }
+        extracted.formats.filter {
+            it.mediaType == MediaType.VIDEO &&
+                it.actionType == MediaActionType.DIRECT_STREAM
+        }
     }
     val audioFormats = remember(extracted) {
         val rawAudio = extracted.formats.filter { it.mediaType == MediaType.AUDIO }
@@ -1395,7 +1409,10 @@ private fun FormatSelectionDialog(
         }
     }
     val imageFormats = remember(extracted) {
-        extracted.formats.filter { it.mediaType == MediaType.IMAGE }
+        extracted.formats.filter {
+            it.mediaType == MediaType.IMAGE &&
+                it.actionType == MediaActionType.DIRECT_STREAM
+        }
     }
 
     Dialog(
@@ -1453,6 +1470,52 @@ private fun FormatSelectionDialog(
                     overflow = TextOverflow.Ellipsis
                 )
 
+                // Live Photo & Photo-to-Video with Music options (ưu tiên hiển thị trên cùng)
+                if (livePhotoFormats.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = AccentPink.copy(alpha = 0.11f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, AccentPink.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = AccentPink,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = if (hasLivePhoto) {
+                                        "✨ Tùy chọn Ảnh Live & Video có nhạc"
+                                    } else {
+                                        "🎬 Tạo Video có nhạc từ Ảnh Story"
+                                    },
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        color = AccentPink,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                )
+                            }
+                            livePhotoFormats.forEach { fmt ->
+                                FormatOptionRow(
+                                    fmt = fmt,
+                                    accentColor = AccentPink,
+                                    onClick = { onSelectFormat(fmt) }
+                                )
+                            }
+                        }
+                    }
+                }
+
                 // Multi-photo / Carousel section
                 if (extracted.mediaItems.isNotEmpty()) {
                     Surface(
@@ -1477,7 +1540,11 @@ private fun FormatSelectionDialog(
                                     modifier = Modifier.size(20.dp)
                                 )
                                 Text(
-                                    text = "Phát hiện bài đăng chứa ${extracted.mediaItems.size} ảnh/slide",
+                                    text = if (hasLivePhoto) {
+                                        "Hoặc tải ảnh tĩnh gốc (${extracted.mediaItems.size} ảnh)"
+                                    } else {
+                                        "Phát hiện bài đăng chứa ${extracted.mediaItems.size} ảnh/slide"
+                                    },
                                     style = MaterialTheme.typography.labelLarge.copy(
                                         color = AccentGreen,
                                         fontWeight = FontWeight.Bold

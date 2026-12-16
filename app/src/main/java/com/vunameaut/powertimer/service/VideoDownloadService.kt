@@ -31,6 +31,8 @@ import com.vunameaut.powertimer.downloader.DownloadStatus
 import com.vunameaut.powertimer.downloader.DownloadTaskState
 import com.vunameaut.powertimer.downloader.ExtractedMediaItem
 import com.vunameaut.powertimer.downloader.ExtractedVideo
+import com.vunameaut.powertimer.downloader.LivePhotoMediaProcessor
+import com.vunameaut.powertimer.downloader.MediaActionType
 import com.vunameaut.powertimer.downloader.MediaType
 import com.vunameaut.powertimer.downloader.StoryLoginRequiredException
 import com.vunameaut.powertimer.downloader.VideoFormatOption
@@ -382,11 +384,20 @@ class VideoDownloadService : Service() {
                 }
 
                 val effectivePref = prefOverride ?: DirectVideoExtractor.getDownloadPreference(applicationContext)
+                val hasLivePhotoItems = extracted.mediaItems.any { !it.liveVideoUrl.isNullOrBlank() }
+                val autoLiveMotionFormat = if (
+                    preReq == null &&
+                    hasLivePhotoItems &&
+                    effectivePref == DownloadPreference.AUTO_HD
+                ) {
+                    extracted.formats.firstOrNull { it.actionType == MediaActionType.LIVE_PHOTO_MOTION_JPG }
+                } else null
 
                 // Kiểm tra xem có phải tải bộ nhiều ảnh / Carousel không
                 val shouldDownloadPhotoItems = when {
                     preReq?.downloadAllPhotos == true -> true
                     preReq?.selectedFormat != null -> false
+                    autoLiveMotionFormat != null -> false
                     extracted.mediaItems.isNotEmpty() && effectivePref != DownloadPreference.AUDIO_MP3 -> true
                     extracted.mediaType == MediaType.IMAGE && extracted.mediaItems.isNotEmpty() -> true
                     else -> false
@@ -395,7 +406,9 @@ class VideoDownloadService : Service() {
                 if (shouldDownloadPhotoItems && extracted.mediaItems.isNotEmpty()) {
                     downloadMultipleMediaItems(taskId, extracted, extracted.mediaItems)
                 } else {
-                    val chosenFormat = preReq?.selectedFormat ?: selectFormatForPreference(extracted, effectivePref)
+                    val chosenFormat = preReq?.selectedFormat
+                        ?: autoLiveMotionFormat
+                        ?: selectFormatForPreference(extracted, effectivePref)
                     downloadSingleFormat(taskId, extracted, chosenFormat)
                 }
             } catch (ce: CancellationException) {
@@ -597,47 +610,60 @@ class VideoDownloadService : Service() {
         getTask(taskId)?.let { updateProgressNotification(it) }
 
         val headers = if (format.headers.isNotEmpty()) format.headers else extracted.headers
-        val savedResult = try {
-            downloadSingleStreamToMediaStore(
-                taskId = taskId,
-                streamUrl = format.downloadUrl,
-                headers = headers,
-                platform = extracted.platform,
-                baseTitle = extracted.title,
-                mediaType = format.mediaType,
-                ext = format.ext,
-                extractAudioFromVideo = format.extractAudioFromVideo,
-                itemIndex = 0,
-                totalItems = 1
-            )
-        } catch (streamErr: Throwable) {
-            if (streamErr is CancellationException) throw streamErr
-            Log.w(TAG, "Direct stream download failed (${streamErr.message}), trying Server Cloud proxy...")
-            val fallbackUrl = "${DirectVideoExtractor.getServerUrl(applicationContext)}/api/proxy-url"
-            val cookie = DirectVideoExtractor.getPlatformCookie(applicationContext, extracted.platform)
-            val serverExtracted = fallbackExtractFromServer(extracted.sourceUrl, extracted.platform, fallbackUrl, cookie)
-                ?: throw streamErr
-            updateTask(taskId) {
-                it.copy(engineUsed = serverExtracted.engineUsed)
+        val savedResult = if (format.actionType != MediaActionType.DIRECT_STREAM) {
+            executeCompositeFormatAction(taskId, extracted, format, headers)
+        } else {
+            try {
+                downloadSingleStreamToMediaStore(
+                    taskId = taskId,
+                    streamUrl = format.downloadUrl,
+                    headers = headers,
+                    platform = extracted.platform,
+                    baseTitle = extracted.title,
+                    mediaType = format.mediaType,
+                    ext = format.ext,
+                    extractAudioFromVideo = format.extractAudioFromVideo,
+                    itemIndex = 0,
+                    totalItems = 1
+                )
+            } catch (streamErr: Throwable) {
+                if (streamErr is CancellationException) throw streamErr
+                Log.w(TAG, "Direct stream download failed (${streamErr.message}), trying Server Cloud proxy...")
+                val fallbackUrl = "${DirectVideoExtractor.getServerUrl(applicationContext)}/api/proxy-url"
+                val cookie = DirectVideoExtractor.getPlatformCookie(applicationContext, extracted.platform)
+                val serverExtracted = fallbackExtractFromServer(extracted.sourceUrl, extracted.platform, fallbackUrl, cookie)
+                    ?: throw streamErr
+                updateTask(taskId) {
+                    it.copy(engineUsed = serverExtracted.engineUsed)
+                }
+                downloadSingleStreamToMediaStore(
+                    taskId = taskId,
+                    streamUrl = serverExtracted.downloadUrl,
+                    headers = serverExtracted.headers,
+                    platform = extracted.platform,
+                    baseTitle = extracted.title,
+                    mediaType = format.mediaType,
+                    ext = format.ext,
+                    extractAudioFromVideo = format.extractAudioFromVideo,
+                    itemIndex = 0,
+                    totalItems = 1
+                )
             }
-            downloadSingleStreamToMediaStore(
-                taskId = taskId,
-                streamUrl = serverExtracted.downloadUrl,
-                headers = serverExtracted.headers,
-                platform = extracted.platform,
-                baseTitle = extracted.title,
-                mediaType = format.mediaType,
-                ext = format.ext,
-                extractAudioFromVideo = format.extractAudioFromVideo,
-                itemIndex = 0,
-                totalItems = 1
-            )
+        }
+
+        val finalMediaType = if (savedResult.fileName.endsWith(".mp4", ignoreCase = true) &&
+            format.actionType == MediaActionType.LIVE_PHOTO_MOTION_JPG
+        ) {
+            MediaType.VIDEO
+        } else {
+            format.mediaType
         }
 
         val finishedTask = updateTask(taskId) {
             it.copy(
                 status = DownloadStatus.COMPLETED,
                 progress = 1f,
+                mediaType = finalMediaType,
                 completedItems = 1,
                 downloadedBytes = savedResult.bytesWritten,
                 totalBytes = savedResult.bytesWritten,
@@ -651,6 +677,187 @@ class VideoDownloadService : Service() {
         persistHistory(applicationContext)
         if (finishedTask != null) {
             showCompletedNotification(finishedTask)
+        }
+    }
+
+    private fun executeCompositeFormatAction(
+        taskId: String,
+        extracted: ExtractedVideo,
+        format: VideoFormatOption,
+        primaryHeaders: Map<String, String>
+    ): SavedMediaFile {
+        val safeBaseName = DirectVideoExtractor.sanitizeTitle(extracted.title)
+            .replace(' ', '_')
+            .take(55)
+        val ts = System.currentTimeMillis() / 1000
+        val secondaryHeaders = format.secondaryHeaders.ifEmpty { extracted.headers }
+        val tempFiles = mutableListOf<File>()
+
+        fun newTemp(prefix: String, ext: String): File =
+            File(cacheDir, "${prefix}_${UUID.randomUUID()}.$ext").also { tempFiles.add(it) }
+
+        try {
+            when (format.actionType) {
+                MediaActionType.LIVE_PHOTO_MOTION_JPG -> {
+                    val liveClipUrl = format.secondaryUrl?.takeIf { it.startsWith("http") }
+                        ?: throw IllegalStateException("Không tìm thấy luồng video của Ảnh Live")
+                    updateTask(taskId) { it.copy(engineUsed = "Đóng gói Motion Photo (.MP.jpg)") }
+                    getTask(taskId)?.let { updateProgressNotification(it) }
+
+                    val rawImg = newTemp("lp_img", "img")
+                    val convertedJpg = newTemp("lp_jpg", "jpg")
+                    val liveClip = newTemp("lp_vid", "mp4")
+                    val packedMotionJpg = newTemp("lp_motion", "jpg")
+
+                    downloadUrlToTempFile(taskId, format.downloadUrl, primaryHeaders, rawImg, 0, 2)
+                    downloadUrlToTempFile(taskId, liveClipUrl, secondaryHeaders, liveClip, 1, 2)
+
+                    val jpegFile = LivePhotoMediaProcessor.ensureJpegFile(rawImg, convertedJpg)
+                    val packed = LivePhotoMediaProcessor.createAndroidMotionPhoto(jpegFile, liveClip, packedMotionJpg)
+                    return if (packed) {
+                        saveLocalFileToMediaStore(
+                            sourceFile = packedMotionJpg,
+                            fileName = "MVIMG_${extracted.platform.displayName}_${safeBaseName}_$ts.MP.jpg",
+                            mimeType = "image/jpeg",
+                            mediaType = MediaType.IMAGE
+                        )
+                    } else if (liveClip.exists() && liveClip.length() > 1024L) {
+                        saveLocalFileToMediaStore(
+                            sourceFile = liveClip,
+                            fileName = "${extracted.platform.displayName}_${safeBaseName}_Live_$ts.mp4",
+                            mimeType = "video/mp4",
+                            mediaType = MediaType.VIDEO
+                        )
+                    } else {
+                        saveLocalFileToMediaStore(
+                            sourceFile = jpegFile,
+                            fileName = "${extracted.platform.displayName}_${safeBaseName}_$ts.jpg",
+                            mimeType = "image/jpeg",
+                            mediaType = MediaType.IMAGE
+                        )
+                    }
+                }
+
+                MediaActionType.LIVE_VIDEO_WITH_MUSIC -> {
+                    val musicUrl = format.secondaryUrl?.takeIf { it.startsWith("http") }
+                    updateTask(taskId) { it.copy(engineUsed = "Ghép Ảnh Live + Nhạc thành Video MP4") }
+                    getTask(taskId)?.let { updateProgressNotification(it) }
+
+                    val liveClip = newTemp("lvm_vid", "mp4")
+                    downloadUrlToTempFile(taskId, format.downloadUrl, primaryHeaders, liveClip, 0, if (musicUrl != null) 2 else 1)
+
+                    if (musicUrl != null) {
+                        val audioFile = newTemp("lvm_aud", "audio")
+                        downloadUrlToTempFile(taskId, musicUrl, secondaryHeaders, audioFile, 1, 2)
+                        val muxedOut = newTemp("lvm_out", "mp4")
+                        updateTask(taskId) { it.copy(progress = 0.92f, engineUsed = "Đang trộn video & nhạc...") }
+                        getTask(taskId)?.let { updateProgressNotification(it) }
+
+                        val muxOk = LivePhotoMediaProcessor.muxVideoWithAudio(liveClip, audioFile, muxedOut)
+                        val finalVid = if (muxOk) muxedOut else liveClip
+                        return saveLocalFileToMediaStore(
+                            sourceFile = finalVid,
+                            fileName = "${extracted.platform.displayName}_${safeBaseName}_LiveMusic_$ts.mp4",
+                            mimeType = "video/mp4",
+                            mediaType = MediaType.VIDEO
+                        )
+                    }
+                    return saveLocalFileToMediaStore(
+                        sourceFile = liveClip,
+                        fileName = "${extracted.platform.displayName}_${safeBaseName}_Live_$ts.mp4",
+                        mimeType = "video/mp4",
+                        mediaType = MediaType.VIDEO
+                    )
+                }
+
+                MediaActionType.PHOTO_SLIDESHOW_WITH_MUSIC -> {
+                    val itemsToRender = if (extracted.mediaItems.isNotEmpty()) {
+                        extracted.mediaItems.take(12)
+                    } else {
+                        listOf(ExtractedMediaItem(url = format.downloadUrl, mediaType = MediaType.IMAGE, headers = primaryHeaders))
+                    }
+                    val musicUrl = format.secondaryUrl?.takeIf { it.startsWith("http") }
+                    val stepCount = itemsToRender.size + if (musicUrl != null) 1 else 0
+                    updateTask(taskId) { it.copy(engineUsed = "Tạo Video có nhạc từ ${itemsToRender.size} ảnh") }
+                    getTask(taskId)?.let { updateProgressNotification(it) }
+
+                    val photoFiles = mutableListOf<File>()
+                    itemsToRender.forEachIndexed { idx, item ->
+                        val imgTmp = newTemp("slide_img_$idx", "img")
+                        val hdrs = if (item.headers.isNotEmpty()) item.headers else primaryHeaders
+                        downloadUrlToTempFile(taskId, item.url, hdrs, imgTmp, idx, stepCount)
+                        photoFiles.add(imgTmp)
+                    }
+
+                    var audioTmp: File? = null
+                    if (musicUrl != null) {
+                        audioTmp = newTemp("slide_aud", "audio")
+                        downloadUrlToTempFile(taskId, musicUrl, secondaryHeaders, audioTmp, stepCount - 1, stepCount)
+                    }
+
+                    updateTask(taskId) { it.copy(progress = 0.92f, engineUsed = "Đang render Video H.264 + Nhạc...") }
+                    getTask(taskId)?.let { updateProgressNotification(it) }
+
+                    val slideOut = newTemp("slide_out", "mp4")
+                    val rendered = LivePhotoMediaProcessor.renderPhotosWithAudioToMp4(
+                        photoFiles = photoFiles,
+                        audioFile = audioTmp,
+                        outputMp4 = slideOut
+                    )
+                    if (!rendered || !slideOut.exists()) {
+                        throw IllegalStateException("Không thể ghép ảnh thành video trên thiết bị này")
+                    }
+                    return saveLocalFileToMediaStore(
+                        sourceFile = slideOut,
+                        fileName = "${extracted.platform.displayName}_${safeBaseName}_Video_$ts.mp4",
+                        mimeType = "video/mp4",
+                        mediaType = MediaType.VIDEO
+                    )
+                }
+
+                MediaActionType.DIRECT_STREAM -> {
+                    return downloadSingleStreamToMediaStore(
+                        taskId = taskId,
+                        streamUrl = format.downloadUrl,
+                        headers = primaryHeaders,
+                        platform = extracted.platform,
+                        baseTitle = extracted.title,
+                        mediaType = format.mediaType,
+                        ext = format.ext,
+                        extractAudioFromVideo = format.extractAudioFromVideo,
+                        itemIndex = 0,
+                        totalItems = 1
+                    )
+                }
+            }
+        } finally {
+            tempFiles.forEach { runCatching { it.delete() } }
+        }
+    }
+
+    private fun downloadUrlToTempFile(
+        taskId: String,
+        streamUrl: String,
+        headers: Map<String, String>,
+        destFile: File,
+        itemIndex: Int,
+        totalItems: Int
+    ) {
+        val conn = openStreamConnection(streamUrl, headers)
+        val code = conn.responseCode
+        if (code !in 200..299) {
+            throw IllegalStateException("Máy chủ trả về mã HTTP $code")
+        }
+        val contentType = conn.contentType?.lowercase().orEmpty()
+        if (contentType.contains("text/html") || contentType.contains("application/json")) {
+            throw IllegalStateException("Luồng trả về không phải file đa phương tiện ($contentType)")
+        }
+        val totalBytes = conn.contentLengthLong.takeIf { it > 0L } ?: -1L
+        destFile.parentFile?.mkdirs()
+        FileOutputStream(destFile).use { out ->
+            conn.inputStream.use { inp ->
+                copyWithProgress(taskId, inp, out, totalBytes, itemIndex, totalItems)
+            }
         }
     }
 
@@ -922,7 +1129,11 @@ class VideoDownloadService : Service() {
                 throw e
             }
         } else {
-            val baseEnvDir = if (mediaType == MediaType.AUDIO) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
+            val baseEnvDir = when (mediaType) {
+                MediaType.IMAGE -> Environment.DIRECTORY_PICTURES
+                MediaType.AUDIO -> Environment.DIRECTORY_MUSIC
+                MediaType.VIDEO -> Environment.DIRECTORY_MOVIES
+            }
             val targetDir = File(Environment.getExternalStoragePublicDirectory(baseEnvDir), "ToolsHub").apply { mkdirs() }
             val outFile = File(targetDir, fileName)
             sourceFile.copyTo(outFile, overwrite = true)

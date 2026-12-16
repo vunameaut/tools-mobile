@@ -75,6 +75,13 @@ enum class MediaType {
     IMAGE
 }
 
+enum class MediaActionType {
+    DIRECT_STREAM,
+    LIVE_PHOTO_MOTION_JPG,
+    LIVE_VIDEO_WITH_MUSIC,
+    PHOTO_SLIDESHOW_WITH_MUSIC
+}
+
 enum class DownloadPreference(
     val title: String,
     val shortLabel: String
@@ -94,7 +101,10 @@ data class VideoFormatOption(
     val ext: String = "mp4",
     val extractAudioFromVideo: Boolean = false,
     val headers: Map<String, String> = emptyMap(),
-    val sizeBytes: Long = 0L
+    val sizeBytes: Long = 0L,
+    val actionType: MediaActionType = MediaActionType.DIRECT_STREAM,
+    val secondaryUrl: String? = null,
+    val secondaryHeaders: Map<String, String> = emptyMap()
 )
 
 data class ExtractedMediaItem(
@@ -108,7 +118,8 @@ data class ExtractedMediaItem(
     val titleSuffix: String = "",
     val width: Int = 0,
     val height: Int = 0,
-    val headers: Map<String, String> = emptyMap()
+    val headers: Map<String, String> = emptyMap(),
+    val liveVideoUrl: String? = null
 )
 
 class StoryLoginRequiredException(

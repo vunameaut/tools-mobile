@@ -543,13 +543,47 @@ object DirectVideoExtractor {
                         val imagesArr = data.optJSONArray("images")
                         if (imagesArr != null && imagesArr.length() > 0) {
                             val imageHeaders = mapOf("User-Agent" to DESKTOP_UA)
+                            val livePhotosArr = data.optJSONArray("live_photos") ?: data.optJSONArray("videos")
+                            val fallbackTopLiveVideo = playUrl.takeIf {
+                                it.startsWith("http") && !it.endsWith(".mp3") && it != musicUrl
+                            }
                             val photoItems = mutableListOf<ExtractedMediaItem>()
                             for (i in 0 until imagesArr.length()) {
                                 val rawElem = imagesArr.opt(i)
+                                var liveVidUrl: String? = null
                                 val imgUrl = when (rawElem) {
                                     is String -> rawElem
-                                    is JSONObject -> rawElem.optString("url").ifBlank { rawElem.optString("src") }
+                                    is JSONObject -> {
+                                        liveVidUrl = resolveTikwmUrl(
+                                            rawElem.optString("live_photo").ifBlank {
+                                                rawElem.optString("video").ifBlank {
+                                                    rawElem.optJSONObject("play_addr")?.optJSONArray("url_list")?.optString(0).orEmpty()
+                                                }
+                                            }
+                                        ).takeIf { it.startsWith("http") && !it.endsWith(".mp3") }
+                                        rawElem.optString("url").ifBlank { rawElem.optString("src") }
+                                    }
                                     else -> ""
+                                }
+                                if (liveVidUrl.isNullOrBlank() && livePhotosArr != null && i < livePhotosArr.length()) {
+                                    val lpElem = livePhotosArr.opt(i)
+                                    val lpRaw = when (lpElem) {
+                                        is String -> resolveTikwmUrl(lpElem)
+                                        is JSONObject -> resolveTikwmUrl(
+                                            lpElem.optString("play").ifBlank {
+                                                lpElem.optString("url").ifBlank {
+                                                    lpElem.optJSONArray("url_list")?.optString(0).orEmpty()
+                                                }
+                                            }
+                                        )
+                                        else -> ""
+                                    }
+                                    if (lpRaw.startsWith("http") && !lpRaw.endsWith(".mp3")) {
+                                        liveVidUrl = lpRaw
+                                    }
+                                }
+                                if (liveVidUrl.isNullOrBlank() && imagesArr.length() == 1 && !fallbackTopLiveVideo.isNullOrBlank()) {
+                                    liveVidUrl = fallbackTopLiveVideo
                                 }
                                 if (imgUrl.startsWith("http")) {
                                     photoItems.add(
@@ -558,28 +592,20 @@ object DirectVideoExtractor {
                                             mediaType = MediaType.IMAGE,
                                             ext = "jpg",
                                             titleSuffix = "Anh_${i + 1}",
-                                            headers = imageHeaders
+                                            headers = imageHeaders,
+                                            liveVideoUrl = liveVidUrl
                                         )
                                     )
                                 }
                             }
                             if (photoItems.isNotEmpty()) {
-                                val formats = mutableListOf<VideoFormatOption>()
-                                val audioCandidate = musicUrl.ifBlank { playUrl }
-                                if (audioCandidate.startsWith("http")) {
-                                    formats.add(
-                                        VideoFormatOption(
-                                            id = "audio_mp3",
-                                            label = "🎵 Nhạc nền bài ảnh (MP3)",
-                                            qualityBadge = "MP3",
-                                            downloadUrl = audioCandidate,
-                                            mediaType = MediaType.AUDIO,
-                                            ext = "mp3",
-                                            extractAudioFromVideo = false,
-                                            headers = headers
-                                        )
-                                    )
-                                }
+                                val hasLive = photoItems.any { !it.liveVideoUrl.isNullOrBlank() }
+                                val formats = buildPhotoAndLiveFormats(
+                                    photoItems = photoItems,
+                                    musicUrl = musicUrl.takeIf { it.startsWith("http") },
+                                    imageHeaders = imageHeaders,
+                                    mediaHeaders = headers
+                                )
                                 return ExtractedVideo(
                                     sourceUrl = originalSourceUrl,
                                     downloadUrl = photoItems.first().url,
@@ -589,7 +615,11 @@ object DirectVideoExtractor {
                                     thumbnailUrl = data.optString("cover").ifBlank { photoItems.first().url },
                                     headers = imageHeaders,
                                     platform = VideoPlatform.TIKTOK,
-                                    engineUsed = "TikTok Photo Slideshow (${photoItems.size} ảnh)",
+                                    engineUsed = if (hasLive) {
+                                        "TikTok Live Photo (${photoItems.size} ảnh)"
+                                    } else {
+                                        "TikTok Photo Slideshow (${photoItems.size} ảnh)"
+                                    },
                                     mediaType = MediaType.IMAGE,
                                     formats = formats,
                                     mediaItems = photoItems
@@ -723,11 +753,18 @@ object DirectVideoExtractor {
                     ?.optString(0)
                     ?.takeIf { it.startsWith("http") }
 
-                // Photo Post / Photo Story (image_post_info) — ưu tiên định dạng JPEG/JPG thay vì HEIC
+                // Photo Post / Photo Story / Live Photo (image_post_info) — ưu tiên định dạng JPEG/JPG thay vì HEIC
                 val imgPostArr = targetAweme.optJSONObject("image_post_info")?.optJSONArray("images")
                 if (imgPostArr != null && imgPostArr.length() > 0) {
                     val photoItems = mutableListOf<ExtractedMediaItem>()
                     val imageHeaders = mapOf("User-Agent" to DESKTOP_UA)
+                    val topFallbackVideoUrls = targetAweme.optJSONObject("video")
+                        ?.optJSONObject("play_addr")
+                        ?.optJSONArray("url_list")
+                    val topFallbackLiveUrl = (0 until (topFallbackVideoUrls?.length() ?: 0))
+                        .mapNotNull { topFallbackVideoUrls?.optString(it) }
+                        .firstOrNull { it.startsWith("http") && !it.endsWith(".mp3") }
+
                     for (i in 0 until imgPostArr.length()) {
                         val imgObj = imgPostArr.optJSONObject(i) ?: continue
                         val urlList = imgObj.optJSONObject("display_image")?.optJSONArray("url_list")
@@ -739,6 +776,17 @@ object DirectVideoExtractor {
                             val lower = it.lowercase()
                             lower.contains(".jpeg") || lower.contains(".jpg") || lower.contains(".png") || lower.contains(".webp")
                         } ?: candidatesList.firstOrNull().orEmpty()
+
+                        val liveUrlList = imgObj.optJSONObject("video")?.optJSONObject("play_addr")?.optJSONArray("url_list")
+                            ?: imgObj.optJSONObject("live_photo_video")?.optJSONObject("play_addr")?.optJSONArray("url_list")
+                            ?: imgObj.optJSONObject("dynamic_image")?.optJSONArray("url_list")
+                        var liveVideoUrl = (0 until (liveUrlList?.length() ?: 0))
+                            .mapNotNull { liveUrlList?.optString(it) }
+                            .firstOrNull { it.startsWith("http") && !it.endsWith(".mp3") }
+                        if (liveVideoUrl.isNullOrBlank() && imgPostArr.length() == 1 && !topFallbackLiveUrl.isNullOrBlank()) {
+                            liveVideoUrl = topFallbackLiveUrl
+                        }
+
                         if (imgUrl.startsWith("http")) {
                             photoItems.add(
                                 ExtractedMediaItem(
@@ -746,25 +794,20 @@ object DirectVideoExtractor {
                                     mediaType = MediaType.IMAGE,
                                     ext = if (imgUrl.lowercase().contains(".webp")) "webp" else "jpg",
                                     titleSuffix = "Anh_${i + 1}",
-                                    headers = imageHeaders
+                                    headers = imageHeaders,
+                                    liveVideoUrl = liveVideoUrl
                                 )
                             )
                         }
                     }
                     if (photoItems.isNotEmpty()) {
-                        val formats = if (musicUrl != null) {
-                            listOf(
-                                VideoFormatOption(
-                                    id = "audio_mp3",
-                                    label = "🎵 Nhạc nền bài ảnh (MP3)",
-                                    qualityBadge = "MP3",
-                                    downloadUrl = musicUrl,
-                                    mediaType = MediaType.AUDIO,
-                                    ext = "mp3",
-                                    headers = headers
-                                )
-                            )
-                        } else emptyList()
+                        val hasLive = photoItems.any { !it.liveVideoUrl.isNullOrBlank() }
+                        val formats = buildPhotoAndLiveFormats(
+                            photoItems = photoItems,
+                            musicUrl = musicUrl,
+                            imageHeaders = imageHeaders,
+                            mediaHeaders = headers
+                        )
                         return ExtractedVideo(
                             sourceUrl = originalSourceUrl,
                             downloadUrl = photoItems.first().url,
@@ -773,7 +816,11 @@ object DirectVideoExtractor {
                             thumbnailUrl = photoItems.first().url,
                             headers = imageHeaders,
                             platform = VideoPlatform.TIKTOK,
-                            engineUsed = "On-Device TikTok Photo Feed (${photoItems.size} ảnh)",
+                            engineUsed = if (hasLive) {
+                                "TikTok Live Photo Feed (${photoItems.size} ảnh)"
+                            } else {
+                                "On-Device TikTok Photo Feed (${photoItems.size} ảnh)"
+                            },
                             mediaType = MediaType.IMAGE,
                             formats = formats,
                             mediaItems = photoItems
@@ -838,7 +885,7 @@ object DirectVideoExtractor {
             val braceStart = jsonText.indexOf('{', imagePostIdx)
             val balanced = if (braceStart >= 0) extractBalancedJson(jsonText, braceStart, '{', '}') else null
             val imageHeaders = mapOf("User-Agent" to DESKTOP_UA)
-            val photoUrls = mutableListOf<String>()
+            val photoPairs = mutableListOf<Pair<String, String?>>()
 
             if (balanced != null) {
                 runCatching {
@@ -856,44 +903,44 @@ object DirectVideoExtractor {
                                 val lower = it.lowercase()
                                 lower.contains(".jpeg") || lower.contains(".jpg") || lower.contains(".png") || lower.contains(".webp")
                             } ?: cands.firstOrNull()
-                            if (!chosen.isNullOrBlank()) photoUrls.add(chosen)
+
+                            val vidObj = itemObj.optJSONObject("video") ?: itemObj.optJSONObject("livePhoto")
+                            val liveVidUrl = extractLiveVideoFromWebJsonObject(vidObj)
+                            if (!chosen.isNullOrBlank()) {
+                                photoPairs.add(chosen to liveVidUrl)
+                            }
                         }
                     }
                 }
             }
 
-            if (photoUrls.isEmpty()) {
+            if (photoPairs.isEmpty()) {
                 val slice = jsonText.substring(imagePostIdx, (imagePostIdx + 30000).coerceAtMost(jsonText.length))
                 Regex(""""urlList"\s*:\s*\[\s*"(https?:[^"]+)"""").findAll(slice).forEach { m ->
                     val u = unescapeJsonString(m.groupValues[1])
-                    if (u.startsWith("http") && !u.endsWith(".mp3")) photoUrls.add(u)
+                    if (u.startsWith("http") && !u.endsWith(".mp3")) photoPairs.add(u to null)
                 }
             }
 
-            val photoItems = photoUrls.distinct().mapIndexed { idx, imgUrl ->
+            val photoItems = photoPairs.distinctBy { it.first }.mapIndexed { idx, (imgUrl, liveVid) ->
                 ExtractedMediaItem(
                     url = imgUrl,
                     mediaType = MediaType.IMAGE,
                     ext = if (imgUrl.lowercase().contains(".webp")) "webp" else "jpg",
                     titleSuffix = "Anh_${idx + 1}",
-                    headers = imageHeaders
+                    headers = imageHeaders,
+                    liveVideoUrl = liveVid
                 )
             }
 
             if (photoItems.isNotEmpty()) {
-                val formats = if (musicUrl != null) {
-                    listOf(
-                        VideoFormatOption(
-                            id = "audio_mp3",
-                            label = "🎵 Nhạc nền bài ảnh (MP3)",
-                            qualityBadge = "MP3",
-                            downloadUrl = musicUrl,
-                            mediaType = MediaType.AUDIO,
-                            ext = "mp3",
-                            headers = dlHeaders
-                        )
-                    )
-                } else emptyList()
+                val hasLive = photoItems.any { !it.liveVideoUrl.isNullOrBlank() }
+                val formats = buildPhotoAndLiveFormats(
+                    photoItems = photoItems,
+                    musicUrl = musicUrl,
+                    imageHeaders = imageHeaders,
+                    mediaHeaders = dlHeaders
+                )
                 return ExtractedVideo(
                     sourceUrl = sourceUrl,
                     downloadUrl = photoItems.first().url,
@@ -901,7 +948,11 @@ object DirectVideoExtractor {
                     thumbnailUrl = photoItems.first().url,
                     headers = imageHeaders,
                     platform = VideoPlatform.TIKTOK,
-                    engineUsed = "On-Device TikTok Photo Slideshow (${photoItems.size} ảnh)",
+                    engineUsed = if (hasLive) {
+                        "TikTok Live Photo (${photoItems.size} ảnh)"
+                    } else {
+                        "On-Device TikTok Photo Slideshow (${photoItems.size} ảnh)"
+                    },
                     mediaType = MediaType.IMAGE,
                     formats = formats,
                     mediaItems = photoItems
@@ -2789,6 +2840,121 @@ object DirectVideoExtractor {
     // ========================================================================
     // FORMAT & PARSING HELPERS
     // ========================================================================
+    internal fun extractLiveVideoFromWebJsonObject(vidObj: JSONObject?): String? {
+        if (vidObj == null) return null
+        val directStr = vidObj.optString("playAddr").ifBlank {
+            vidObj.optString("downloadAddr").ifBlank {
+                vidObj.optString("url").ifBlank { vidObj.optString("src") }
+            }
+        }
+        if (directStr.startsWith("http") && !directStr.endsWith(".mp3")) return directStr
+
+        val listCandidates = listOfNotNull(
+            vidObj.optJSONObject("playAddr")?.optJSONArray("urlList"),
+            vidObj.optJSONObject("PlayAddr")?.optJSONArray("UrlList"),
+            vidObj.optJSONObject("play_addr")?.optJSONArray("url_list"),
+            vidObj.optJSONObject("downloadAddr")?.optJSONArray("urlList"),
+            vidObj.optJSONArray("urlList"),
+            vidObj.optJSONArray("url_list")
+        )
+        for (arr in listCandidates) {
+            for (i in 0 until arr.length()) {
+                val candidate = arr.optString(i)
+                if (candidate.startsWith("http") && !candidate.endsWith(".mp3")) {
+                    return candidate
+                }
+            }
+        }
+        return null
+    }
+
+    internal fun buildPhotoAndLiveFormats(
+        photoItems: List<ExtractedMediaItem>,
+        musicUrl: String?,
+        imageHeaders: Map<String, String>,
+        mediaHeaders: Map<String, String>
+    ): List<VideoFormatOption> {
+        val list = mutableListOf<VideoFormatOption>()
+        val hasMusic = !musicUrl.isNullOrBlank() && musicUrl.startsWith("http")
+        val firstLiveItem = photoItems.firstOrNull { !it.liveVideoUrl.isNullOrBlank() }
+
+        if (firstLiveItem != null) {
+            val liveVidUrl = firstLiveItem.liveVideoUrl!!
+            list.add(
+                VideoFormatOption(
+                    id = "live_photo_motion_jpg",
+                    label = "✨ Tải Ảnh Live (Motion Photo .jpg)",
+                    qualityBadge = "LIVE PHOTO",
+                    downloadUrl = firstLiveItem.url,
+                    mediaType = MediaType.IMAGE,
+                    ext = "jpg",
+                    headers = imageHeaders,
+                    actionType = MediaActionType.LIVE_PHOTO_MOTION_JPG,
+                    secondaryUrl = liveVidUrl,
+                    secondaryHeaders = mediaHeaders
+                )
+            )
+            if (hasMusic) {
+                list.add(
+                    VideoFormatOption(
+                        id = "live_video_with_music",
+                        label = "🎬 Chuyển Ảnh Live thành Video có nhạc (MP4)",
+                        qualityBadge = "VIDEO + NHẠC",
+                        downloadUrl = liveVidUrl,
+                        mediaType = MediaType.VIDEO,
+                        ext = "mp4",
+                        headers = mediaHeaders,
+                        actionType = MediaActionType.LIVE_VIDEO_WITH_MUSIC,
+                        secondaryUrl = musicUrl,
+                        secondaryHeaders = mediaHeaders
+                    )
+                )
+            }
+            list.add(
+                VideoFormatOption(
+                    id = "live_video_raw",
+                    label = "🎞️ Tải Clip Ảnh Live gốc (MP4)",
+                    qualityBadge = "LIVE MP4",
+                    downloadUrl = liveVidUrl,
+                    mediaType = MediaType.VIDEO,
+                    ext = "mp4",
+                    headers = mediaHeaders,
+                    actionType = MediaActionType.DIRECT_STREAM
+                )
+            )
+        } else if (hasMusic && photoItems.isNotEmpty()) {
+            list.add(
+                VideoFormatOption(
+                    id = "photo_slideshow_with_music",
+                    label = "🎬 Chuyển Ảnh Story thành Video có nhạc (MP4)",
+                    qualityBadge = "VIDEO + NHẠC",
+                    downloadUrl = photoItems.first().url,
+                    mediaType = MediaType.VIDEO,
+                    ext = "mp4",
+                    headers = imageHeaders,
+                    actionType = MediaActionType.PHOTO_SLIDESHOW_WITH_MUSIC,
+                    secondaryUrl = musicUrl,
+                    secondaryHeaders = mediaHeaders
+                )
+            )
+        }
+
+        if (hasMusic) {
+            list.add(
+                VideoFormatOption(
+                    id = "audio_mp3",
+                    label = "🎵 Tải Nhạc nền bài ảnh (MP3)",
+                    qualityBadge = "MP3",
+                    downloadUrl = musicUrl!!,
+                    mediaType = MediaType.AUDIO,
+                    ext = "mp3",
+                    headers = mediaHeaders
+                )
+            )
+        }
+        return list
+    }
+
     private fun buildDefaultFormats(
         primaryUrl: String,
         hdUrl: String?,
