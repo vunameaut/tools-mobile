@@ -32,7 +32,6 @@ import com.vunameaut.powertimer.R
 import com.vunameaut.powertimer.data.model.ShutdownMode
 import com.vunameaut.powertimer.manager.ScreenTimeoutStateMachine
 import com.vunameaut.powertimer.receiver.DeviceAdminSampleReceiver
-import com.vunameaut.powertimer.service.PowerAccessibilityService
 import com.vunameaut.powertimer.service.TimerForegroundService
 
 /**
@@ -440,7 +439,7 @@ class BlackoutSleepActivity : Activity() {
 
         val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
         val isAdminActive = dpm?.isAdminActive(ComponentName(this, DeviceAdminSampleReceiver::class.java)) ?: false
-        val hasAcc = PowerAccessibilityService.instance != null
+        val hasAcc = false
         val canWrite = Settings.System.canWrite(this)
 
         // Nếu chọn Tắt Chuẩn Ngân Hàng nhưng chưa cấp bất kỳ quyền khóa nào -> Ở lại Màn Đen OLED 0% bảo vệ pin ngay!

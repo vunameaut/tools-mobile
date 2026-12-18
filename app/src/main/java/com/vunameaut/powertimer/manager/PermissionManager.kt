@@ -12,47 +12,19 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.vunameaut.powertimer.receiver.DeviceAdminSampleReceiver
-import com.vunameaut.powertimer.service.PowerAccessibilityService
 import rikka.shizuku.Shizuku
 import java.io.File
 
 class PermissionManager(private val context: Context) {
 
-    fun isAccessibilityServiceEnabled(): Boolean {
-        val cn = ComponentName(context, PowerAccessibilityService::class.java)
-        val compState = context.packageManager.getComponentEnabledSetting(cn)
-        if (compState == PackageManager.COMPONENT_ENABLED_STATE_DISABLED ||
-            compState == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT
-        ) {
-            // Trong AndroidManifest.xml mặc định android:enabled="false"
-            if (PowerAccessibilityService.instance == null) return false
-        }
-
-        val expectedComponentName = cn.flattenToString()
-        val enabledServices = Settings.Secure.getString(
-            context.contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-        ) ?: return false
-
-        return enabledServices.split(":").any {
-            it.equals(expectedComponentName, ignoreCase = true)
-        }
-    }
+    fun isAccessibilityServiceEnabled(): Boolean = false
 
     fun openAccessibilitySettings() {
-        // Bật Component trước khi mở trang Cài đặt Trợ năng
-        PowerAccessibilityService.setComponentEnabled(context, true)
-        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK
-        }
-        context.startActivity(intent)
+        // Đã gỡ bỏ AccessibilityService để tương thích 100% với App Ngân hàng & VNeID
     }
 
-    /**
-     * Tắt và ẩn hoàn toàn dịch vụ Trợ năng để tương thích 100% với các ứng dụng Ngân hàng & VNeID.
-     */
     fun disableAccessibilityForBanking() {
-        PowerAccessibilityService.disableAndHideForBanking(context)
+        // Đã gỡ bỏ AccessibilityService khỏi ứng dụng
     }
 
     fun canWriteSystemSettings(): Boolean {
@@ -114,6 +86,17 @@ class PermissionManager(private val context: Context) {
         val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
         val adminComponent = ComponentName(context, DeviceAdminSampleReceiver::class.java)
         return dpm.isAdminActive(adminComponent)
+    }
+
+    fun deactivateDeviceAdmin(): Boolean {
+        return runCatching {
+            val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+            val adminComponent = ComponentName(context, DeviceAdminSampleReceiver::class.java)
+            if (dpm.isAdminActive(adminComponent)) {
+                dpm.removeActiveAdmin(adminComponent)
+            }
+            true
+        }.getOrDefault(false)
     }
 
     fun requestDeviceAdmin() {

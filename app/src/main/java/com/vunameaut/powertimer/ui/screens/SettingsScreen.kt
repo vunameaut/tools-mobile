@@ -161,10 +161,24 @@ fun SettingsScreen(
             )
 
             PermissionItem(
-                title = "Quản trị viên thiết bị (Khóa tức thì)",
-                description = "Khóa màn hình ngay lập tức 0.1s mà không dùng Trợ năng (lần mở máy tiếp theo có thể cần nhập mã PIN).",
+                title = if (permissions.isDeviceAdminActive) {
+                    "Quản trị viên thiết bị (Đang BẬT — Bấm để Tắt)"
+                } else {
+                    "Quản trị viên thiết bị (Khóa tức thì)"
+                },
+                description = if (permissions.isDeviceAdminActive) {
+                    "Đang bật Quản trị thiết bị có thể chặn gỡ app hoặc khiến 1 số App Ngân hàng cảnh báo. Bấm vào đây để tắt ngay trong 1 chạm."
+                } else {
+                    "Tùy chọn khóa màn hình 0.1s (lưu ý: cần tắt quyền này trước khi gỡ app)."
+                },
                 isGranted = permissions.isDeviceAdminActive,
-                onGrantClick = { viewModel.requestDeviceAdmin() },
+                onGrantClick = {
+                    if (permissions.isDeviceAdminActive) {
+                        viewModel.deactivateDeviceAdmin()
+                    } else {
+                        viewModel.requestDeviceAdmin()
+                    }
+                },
                 modifier = Modifier.padding(vertical = 4.dp)
             )
 
@@ -185,24 +199,10 @@ fun SettingsScreen(
             )
 
             PermissionItem(
-                title = if (permissions.isAccessibilityEnabled) {
-                    "Trợ năng đang BẬT (Bấm vào để Tắt cho Ngân hàng)"
-                } else {
-                    "Dịch vụ Trợ năng (Đã tắt để bảo vệ Ngân hàng)"
-                },
-                description = if (permissions.isAccessibilityEnabled) {
-                    "Đang bật Trợ năng có thể khiến App Ngân hàng báo lỗi. Hãy chuyển sang chế độ Chuẩn Ngân Hàng phía trên."
-                } else {
-                    "Đã ẩn hoàn toàn dịch vụ Trợ năng khỏi hệ thống để các ứng dụng Ngân hàng hoạt động mượt mà."
-                },
-                isGranted = !permissions.isAccessibilityEnabled,
-                onGrantClick = {
-                    if (permissions.isAccessibilityEnabled) {
-                        viewModel.disableAccessibilityForBanking()
-                    } else {
-                        viewModel.openAccessibilitySettings()
-                    }
-                },
+                title = "An toàn cho App Ngân hàng & VNeID",
+                description = "Đã gỡ bỏ hoàn toàn dịch vụ Trợ năng (Accessibility) khỏi ứng dụng để không bị App Ngân hàng chặn.",
+                isGranted = true,
+                onGrantClick = {},
                 modifier = Modifier.padding(vertical = 4.dp)
             )
         }

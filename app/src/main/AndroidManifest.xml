@@ -127,19 +127,7 @@
             android:name=".ui.screens.FakeCallAlarmReceiver"
             android:exported="false" />
 
-        <!-- Accessibility Service (Mặc định tắt/ẩn Component để App Ngân hàng không quét thấy) -->
-        <service
-            android:name=".service.PowerAccessibilityService"
-            android:enabled="false"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
-            </intent-filter>
-            <meta-data
-                android:name="android.accessibilityservice"
-                android:resource="@xml/accessibility_service_config" />
-        </service>
+        <!-- Đã gỡ bỏ hoàn toàn PowerAccessibilityService khỏi Manifest để tương thích 100% với App Ngân hàng & VNeID -->
 
         <!-- Device Admin Receiver for instant lock screen (Sleep mode) -->
         <receiver

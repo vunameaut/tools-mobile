@@ -561,7 +561,7 @@ fun HomeScreen(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                ShutdownMode.entries.forEach { mode ->
+                ShutdownMode.entries.filterNot { it.requiresAccessibility }.forEach { mode ->
                     val isAvailable = when (mode) {
                         ShutdownMode.BANK_SAFE_SLEEP -> permissions.canWriteSettings
                         ShutdownMode.DEVICE_ADMIN -> permissions.isDeviceAdminActive

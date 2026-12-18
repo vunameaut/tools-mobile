@@ -79,13 +79,9 @@ class TimerViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setMode(mode: ShutdownMode) {
-        _selectedMode.value = mode
-        TimerForegroundService.updatePresetSeconds(getApplication(), _selectedSeconds.value, mode)
-        // Nếu người dùng chọn chế độ Chuẩn Ngân Hàng, tự động tắt/ẩn Trợ năng nếu đang bật
-        if (!mode.requiresAccessibility) {
-            permissionManager.disableAccessibilityForBanking()
-            refreshPermissions()
-        }
+        val safeMode = if (mode.requiresAccessibility) ShutdownMode.BANK_SAFE_SLEEP else mode
+        _selectedMode.value = safeMode
+        TimerForegroundService.updatePresetSeconds(getApplication(), _selectedSeconds.value, safeMode)
     }
 
     fun disableAccessibilityForBanking() {
@@ -94,9 +90,26 @@ class TimerViewModel(application: Application) : AndroidViewModel(application) {
             _selectedMode.value = ShutdownMode.BANK_SAFE_SLEEP
         }
         refreshPermissions()
+    }
+
+    fun deactivateDeviceAdmin() {
+        val ok = permissionManager.deactivateDeviceAdmin()
+        if (_selectedMode.value == ShutdownMode.DEVICE_ADMIN) {
+            _selectedMode.value = ShutdownMode.BANK_SAFE_SLEEP
+            TimerForegroundService.updatePresetSeconds(
+                getApplication(),
+                _selectedSeconds.value,
+                ShutdownMode.BANK_SAFE_SLEEP
+            )
+        }
+        refreshPermissions()
         Toast.makeText(
             getApplication(),
-            "Đã tắt & ẩn hoàn toàn Trợ năng! Bạn có thể dùng mọi App Ngân hàng bình thường.",
+            if (ok) {
+                "Đã tắt quyền Quản trị thiết bị! Bạn có thể vào App Ngân hàng hoặc gỡ ứng dụng bình thường."
+            } else {
+                "Không thể tắt tự động, hãy tắt trong Cài đặt > Ứng dụng quản trị thiết bị."
+            },
             Toast.LENGTH_LONG
         ).show()
     }

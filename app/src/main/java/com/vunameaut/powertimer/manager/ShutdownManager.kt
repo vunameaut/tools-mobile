@@ -8,7 +8,6 @@ import android.provider.Settings
 import android.util.Log
 import com.vunameaut.powertimer.data.model.ShutdownMode
 import com.vunameaut.powertimer.receiver.DeviceAdminSampleReceiver
-import com.vunameaut.powertimer.service.PowerAccessibilityService
 import com.vunameaut.powertimer.ui.screens.BlackoutSleepActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -118,16 +117,6 @@ class ShutdownManager(private val context: Context) {
 
     private suspend fun executeBankSafeSleepWithResult(): ShutdownExecutionResult {
         return try {
-            val acc = PowerAccessibilityService.instance
-            if (acc != null) {
-                acc.performGoHome()
-                delay(250L)
-                if (acc.performLockScreen(autoDisableAfterLock = true)) {
-                    return ShutdownExecutionResult(succeeded = true)
-                }
-            }
-            PowerAccessibilityService.disableAndHideForBanking(context)
-
             if (Settings.System.canWrite(context)) {
                 val applied = BlackoutSleepActivity.triggerNaturalHomeScreenLock(context)
                 return ShutdownExecutionResult(succeeded = true, appliedTimeoutMs = applied)
@@ -178,25 +167,10 @@ class ShutdownManager(private val context: Context) {
     }
 
     private suspend fun executeAccessibilityLock(): Boolean {
-        val accessibilityService = PowerAccessibilityService.instance
-        if (accessibilityService != null && accessibilityService.performLockScreen(autoDisableAfterLock = true)) {
-            return true
-        }
-        if (executeDeviceAdminLock(allowFallback = false)) {
-            return true
-        }
         return executeBankSafeSleep()
     }
 
     private suspend fun executeHomeAndLock(): Boolean {
-        val accessibilityService = PowerAccessibilityService.instance
-        if (accessibilityService != null) {
-            accessibilityService.performGoHome()
-            delay(450L)
-            if (accessibilityService.performLockScreen(autoDisableAfterLock = true)) {
-                return true
-            }
-        }
-        return executeAccessibilityLock()
+        return executeBankSafeSleep()
     }
 }
